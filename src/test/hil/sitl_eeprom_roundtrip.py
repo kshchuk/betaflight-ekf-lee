@@ -61,22 +61,35 @@ def boot(elf: Path, run: Path, offset: int, tries: int = 10) -> subprocess.Popen
 
 
 def cli(proc: subprocess.Popen, commands: list[str], save: bool = False) -> str:
+    """Run CLI commands, then save or exit: both restart the firmware, which ends the SITL process. The output is
+    read all along, so a long diff never fills the SITL's transmit buffer."""
     s = socket.create_connection(("127.0.0.1", proc.tcp), timeout=2)
+    s.settimeout(0.05)
+    out = bytearray()
+
+    def drain(seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            try:
+                d = s.recv(65536)
+                if not d:
+                    return
+                out.extend(d)
+            except OSError:
+                pass
+
     s.sendall(b"#")
-    time.sleep(0.3)
+    drain(0.3)
     for c in commands + (["save"] if save else ["exit"]):
         s.sendall((c + "\n").encode())
-        time.sleep(0.1)
-    time.sleep(1.5)
-    out = b""
-    s.settimeout(0.3)
-    try:
-        while (d := s.recv(65536)):
-            out += d
-    except OSError:
-        pass
+        drain(0.3)
+    end = time.monotonic() + 20
+    while proc.poll() is None and time.monotonic() < end:
+        drain(0.1)
     s.close()
-    proc.wait(5)
+    if proc.poll() is None:
+        proc.kill()
+        raise RuntimeError("the SITL did not restart after the CLI session")
     return out.decode(errors="replace")
 
 
