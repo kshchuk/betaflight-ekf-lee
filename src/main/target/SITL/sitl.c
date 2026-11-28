@@ -77,10 +77,18 @@ static pthread_mutex_t updateLock;
 static pthread_mutex_t mainLoopLock;
 static char simulator_ip[32] = "127.0.0.1";
 
+#if defined(USE_HIL_SIH) && defined(HIL_SITL_PORT_OFFSET)
+// HIL-SIH SITL with all ports moved (see drivers/serial_tcp.c)
+#define PORT_PWM_RAW    (9001 + HIL_SITL_PORT_OFFSET)
+#define PORT_PWM        (9002 + HIL_SITL_PORT_OFFSET)
+#define PORT_STATE      (9003 + HIL_SITL_PORT_OFFSET)
+#define PORT_RC         (9004 + HIL_SITL_PORT_OFFSET)
+#else
 #define PORT_PWM_RAW    9001    // Out
 #define PORT_PWM        9002    // Out
 #define PORT_STATE      9003    // In
 #define PORT_RC         9004    // In
+#endif
 
 int targetParseArgs(int argc, char * argv[])
 {
@@ -212,6 +220,16 @@ static void* udpThread(void* data)
 
     while (workerRunning) {
         n = udpRecv(&stateLink, &fdmPkt, sizeof(fdm_packet), 100);
+#ifdef USE_HIL_SIH
+        // HIL-SIH: the physics runs in the firmware; an external simulator's state must not reach the sensors,
+        // and the SITL clock must not follow packet timing: updateState() is never called, so simRate stays 1
+        // (the firmware's clock is real time; a burst of fdm packets cannot make it race ahead)
+        if (n == sizeof(fdm_packet) && !fdm_received) {
+            printf("[SITL] HIL-SIH build: ignoring fdm packets from %s:%d\n", inet_ntoa(stateLink.recv.sin_addr), stateLink.recv.sin_port);
+            fdm_received = true;
+        }
+        continue;
+#endif
         if (n == sizeof(fdm_packet)) {
             if (!fdm_received) {
                 printf("[SITL] new fdm %d t:%f from %s:%d\n", n, fdmPkt.timestamp, inet_ntoa(stateLink.recv.sin_addr), stateLink.recv.sin_port);
@@ -284,6 +302,11 @@ static void* tcpThread(void* data)
 // system
 void systemInit(void)
 {
+#ifdef USE_HIL_SIH
+    setvbuf(stdout, NULL, _IOLBF, 0);   // line by line: a log that shows foreign fdm packets as they come
+    printf("[SITL] HIL-SIH build: physics runs in the firmware, fdm input ignored, no motor output (TCP %d, RC UDP %d)\n",
+        5761 + PORT_RC - 9004, PORT_RC);
+#endif
     int ret;
 
     clock_gettime(CLOCK_MONOTONIC, &start_time);

@@ -38,7 +38,12 @@
 #include "io/serial.h"
 #include "serial_tcp.h"
 
+#if defined(USE_HIL_SIH) && defined(HIL_SITL_PORT_OFFSET)
+// HIL-SIH SITL: -DHIL_SITL_PORT_OFFSET=100 moves all SITL ports (TCP 5861.., UDP 9101..), to run next to a stock SITL
+#define BASE_PORT (5760 + HIL_SITL_PORT_OFFSET)
+#else
 #define BASE_PORT 5760
+#endif
 
 static const struct serialPortVTable tcpVTable; // Forward
 static tcpPort_t tcpSerialPorts[SERIAL_PORT_COUNT];
