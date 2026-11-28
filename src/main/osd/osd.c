@@ -98,6 +98,10 @@
 #include "sensors/battery.h"
 #include "sensors/sensors.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #ifdef USE_HARDWARE_REVISION_DETECTION
 #include "hardware_revision.h"
 #endif
@@ -1557,6 +1561,15 @@ void osdUpdate(timeUs_t currentTimeUs)
 #endif // USE_SPEC_PREARM_SCREEN
 
     case OSD_STATE_COMMIT:
+#ifdef USE_HIL_SIH
+        // HIL: a banner on every screen the OSD draws (not over the CMS menus)
+#ifdef USE_CMS
+        if (!displayIsGrabbed(osdDisplayPort))
+#endif
+        {
+            hilSihOsdDraw(osdDisplayPort);
+        }
+#endif
         displayCommitTransaction(osdDisplayPort);
 
         if (resumeRefreshAt) {

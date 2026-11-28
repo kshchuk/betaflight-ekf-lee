@@ -41,6 +41,10 @@
 
 #include "io/vtx_control.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #include "pg/pg.h"
 #include "pg/pg_ids.h"
 
@@ -134,6 +138,11 @@ STATIC_UNIT_TESTED vtxSettingsConfig_t vtxGetSettings(void)
         (settings.lowPowerDisarm == VTX_LOW_POWER_DISARM_UNTIL_FIRST_ARM && !ARMING_FLAG(WAS_EVER_ARMED)))) {
         settings.power = VTX_TABLE_DEFAULT_POWER;
     }
+
+#ifdef USE_HIL_SIH
+    // HIL: the lowest power level, armed or not (on USB the board has no airflow and overheats at higher power)
+    settings.power = hilSihVtxPowerIndex();
+#endif
 
     return settings;
 }

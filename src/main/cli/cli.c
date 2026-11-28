@@ -111,6 +111,10 @@ bool cliMode = false;
 #include "flight/position.h"
 #include "flight/servos.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #include "io/asyncfatfs/asyncfatfs.h"
 #include "io/beeper.h"
 #include "io/flashfs.h"
@@ -3905,6 +3909,12 @@ static void cliDshotProg(const char *cmdName, char *cmdline)
 #ifdef USE_ESCSERIAL
 static void cliEscPassthrough(const char *cmdName, char *cmdline)
 {
+#ifdef USE_HIL_SIH
+    // HIL builds never talk to the ESCs: ESC serial drives the motor pins
+    UNUSED(cmdline);
+    cliPrintErrorLinef(cmdName, "NOT AVAILABLE IN THE HIL BUILD");
+    return;
+#endif
     if (isEmpty(cmdline)) {
         cliShowInvalidArgumentCountError(cmdName);
 
@@ -4619,6 +4629,10 @@ static void cliStatus(const char *cmdName, char *cmdline)
     UNUSED(cmdName);
     UNUSED(cmdline);
 
+#ifdef USE_HIL_SIH
+    cliPrintLine("*** HIL-SIH BUILD: simulated physics, motor outputs disabled - NOT FOR FLIGHT ***");
+#endif
+
     // MCU type, clock, vrefint, core temperature
 
     cliPrintf("MCU %s Clock=%dMHz", getMcuTypeById(getMcuTypeId()), (SystemCoreClock / 1000000));
@@ -4833,6 +4847,22 @@ if (buildKey) {
         cliPrintf(" %s", armingDisableFlagNames[bitpos]);
     }
     cliPrintLinefeed();
+
+#ifdef USE_HIL_SIH
+    hilSihStatus_t hil;
+    hilSihGetStatus(&hil);
+    cliPrintLinef("HIL: %s, model %dHz, sim time %ds, pos %d,%d,%d mm%s%s",
+        hil.lockout ? "LOCKOUT (real battery seen, reboot on USB only)" : "ok",
+        (int)hil.modelRateHz, (int)(hil.simTimeMs / 1000),
+        (int)hil.posMm[0], (int)hil.posMm[1], (int)hil.posMm[2],
+        hil.resting ? ", resting" : "", hil.frozen ? ", FROZEN" : "");
+    cliPrintLinef("HIL battery: sim %d.%02dV %d.%02dA %d%%, real VBAT %d.%02dV (arming locked out above 2.50V)",
+        hil.simVbatCv / 100, hil.simVbatCv % 100, hil.simIbatCa / 100, hil.simIbatCa % 100, (int)hil.socPercent,
+        hil.realVbatCv / 100, hil.realVbatCv % 100);
+    cliPrintLinef("HIL stream: %dHz, sent %u, dropped %u; overruns %u, model faults %u, VTX pit request %s",
+        (int)hil.streamRateHz, (unsigned)hil.streamSent, (unsigned)hil.streamDropped, (unsigned)hil.overruns,
+        (unsigned)hil.faults, hil.vtxPitRequested ? "sent" : "not sent");
+#endif
 }
 
 static void cliTasks(const char *cmdName, char *cmdline)
@@ -4911,6 +4941,10 @@ static void printVersion(bool printBoardInfo)
     );
 
     cliPrintLinefeed();
+
+#ifdef USE_HIL_SIH
+    cliPrintLine("# HIL-SIH BUILD: simulated physics, motor outputs disabled - NOT FOR FLIGHT");
+#endif
 
 #if defined(__CONFIG_REVISION__)
     cliPrintLinef("# config rev: %s", shortConfigGitRevision);

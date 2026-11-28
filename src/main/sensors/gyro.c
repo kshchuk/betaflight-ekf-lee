@@ -59,6 +59,10 @@
 #include "sensors/gyro.h"
 #include "sensors/gyro_init.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #if ((TARGET_FLASH_SIZE > 128) && (defined(USE_GYRO_SPI_ICM20601) || defined(USE_GYRO_SPI_ICM20689) || defined(USE_GYRO_SPI_MPU6500)))
 #define USE_GYRO_SLEW_LIMITER
 #endif
@@ -385,6 +389,10 @@ static FAST_CODE void gyroUpdateSensor(gyroSensor_t *gyroSensor)
         return;
     }
     gyroSensor->gyroDev.dataReady = false;
+#ifdef USE_HIL_SIH
+    // HIL: the on-board model's sample replaces the sensor's before anything uses it (calibration included)
+    hilSihOverrideGyro(&gyroSensor->gyroDev);
+#endif
 
     if (isGyroSensorCalibrationComplete(gyroSensor)) {
         // move 16-bit gyro data into 32-bit variables to avoid overflows in calculations
@@ -411,6 +419,9 @@ static FAST_CODE void gyroUpdateSensor(gyroSensor_t *gyroSensor)
 
 FAST_CODE void gyroUpdate(void)
 {
+#ifdef USE_HIL_SIH
+    hilSihGyroTick();   // advance the on-board model to this sample
+#endif
     switch (gyro.gyroToUse) {
     case GYRO_CONFIG_USE_GYRO_1:
         gyroUpdateSensor(&gyro.gyroSensor1);

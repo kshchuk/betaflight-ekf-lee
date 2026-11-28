@@ -40,6 +40,10 @@
 #include "sensors/battery.h"
 #include "sensors/esc_sensor.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #include "current.h"
 
 const char * const currentMeterSourceNames[CURRENT_METER_COUNT] = {
@@ -146,7 +150,13 @@ void currentMeterADCInit(void)
 
 void currentMeterADCRefresh(int32_t lastUpdateAt)
 {
-#ifdef USE_ADC
+#if defined(USE_HIL_SIH) && (defined(USE_ADC) || defined(USE_VIRTUAL_CURRENT_METER))
+    // HIL: the simulated pack current in place of the shunt
+    UNUSED(currentMeterADCToCentiamps);
+    currentMeterADCState.amperageLatest = hilSihBatteryCurrentCa();
+    currentMeterADCState.amperage = currentMeterADCState.amperageLatest;
+    updateCurrentmAhDrawnState(&currentMeterADCState.mahDrawnState, currentMeterADCState.amperageLatest, lastUpdateAt);
+#elif defined(USE_ADC)
     const uint16_t iBatSample = adcGetChannel(ADC_CURRENT);
     currentMeterADCState.amperageLatest = currentMeterADCToCentiamps(iBatSample);
     currentMeterADCState.amperage = currentMeterADCToCentiamps(pt1FilterApply(&adciBatFilter, iBatSample));

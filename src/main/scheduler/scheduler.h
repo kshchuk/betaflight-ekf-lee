@@ -179,6 +179,9 @@ typedef enum {
 #ifdef USE_RC_STATS
     TASK_RC_STATS,
 #endif
+#ifdef USE_HIL_SIH
+    TASK_HIL_SIH,
+#endif
 
     /* Count of real tasks */
     TASK_COUNT,

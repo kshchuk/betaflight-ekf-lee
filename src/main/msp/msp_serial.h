@@ -123,3 +123,6 @@ void mspSerialReleaseSharedTelemetryPorts(void);
 mspDescriptor_t getMspSerialPortDescriptor(const uint8_t portIdentifier);
 int mspSerialPush(serialPortIdentifier_e port, uint8_t cmd, uint8_t *data, int datalen, mspDirection_e direction, mspVersion_e mspVersion);
 uint32_t mspSerialTxBytesFree(void);
+#ifdef USE_HIL_SIH
+int mspSerialPushV2NonBlocking(mspDescriptor_t desc, uint16_t cmd, const uint8_t *data, int datalen);
+#endif

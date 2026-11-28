@@ -45,6 +45,12 @@
 #include "sensors/battery.h"
 #include "sensors/esc_sensor.h"
 
+#ifdef USE_HIL_SIH
+#include <math.h>
+
+#include "hil/hil_sih.h"
+#endif
+
 #include "voltage.h"
 
 const char * const voltageMeterSourceNames[VOLTAGE_METER_COUNT] = {
@@ -170,6 +176,21 @@ void voltageMeterADCRefresh(void)
 {
     for (uint8_t i = 0; i < MAX_VOLTAGE_SENSOR_ADC && i < ARRAYLEN(voltageMeterAdcChannelMap); i++) {
         voltageMeterADCState_t *state = &voltageMeterADCStates[i];
+#ifdef USE_HIL_SIH
+        if (i == VOLTAGE_SENSOR_ADC_VBAT) {
+            // HIL: Betaflight sees the simulated pack, through the same filters (in 0.01 V instead of ADC counts);
+            // the real VBAT ADC only feeds the HIL battery lockout
+            const uint16_t simSample = hilSihBatteryVoltageCv();
+            state->voltageDisplayFiltered = lrintf(pt1FilterApply(&state->displayFilter, simSample));
+            state->voltageUnfiltered = simSample;
+#if defined(USE_BATTERY_VOLTAGE_SAG_COMPENSATION)
+            if (isSagCompensationConfigured()) {
+                state->voltageSagFiltered = lrintf(pt1FilterApply(&state->sagFilter, simSample));
+            }
+#endif
+            continue;
+        }
+#endif
 #ifdef USE_ADC
         // store the battery voltage with some other recent battery voltage readings
 

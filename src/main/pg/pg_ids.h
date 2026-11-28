@@ -157,7 +157,8 @@
 #define PG_MSP_CONFIG               557
 #define PG_SOFTSERIAL_PIN_CONFIG    558
 #define PG_CRSF_IMU_CONFIG          559
-#define PG_BETAFLIGHT_END           559
+#define PG_HIL_SIH_CONFIG           560 // HIL-SIH builds only (USE_HIL_SIH)
+#define PG_BETAFLIGHT_END           560
 
 
 // OSD configuration (subject to change)

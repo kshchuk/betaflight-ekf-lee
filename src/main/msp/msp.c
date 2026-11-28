@@ -92,6 +92,10 @@
 #include "flight/rpm_filter.h"
 #include "flight/servos.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #include "io/asyncfatfs/asyncfatfs.h"
 #include "io/beeper.h"
 #include "io/flashfs.h"
@@ -291,6 +295,14 @@ static void mspFcSetPassthroughCommand(sbuf_t *dst, sbuf_t *src, mspPostProcessF
         mspPassthroughMode = sbufReadU8(src);
         mspPassthroughArgument = sbufReadU8(src);
     }
+
+#ifdef USE_HIL_SIH
+    // HIL builds never talk to the ESCs (the 4-way interface and ESC serial drive the motor pins)
+    if (mspPassthroughMode != MSP_PASSTHROUGH_SERIAL_ID && mspPassthroughMode != MSP_PASSTHROUGH_SERIAL_FUNCTION_ID) {
+        sbufWriteU8(dst, 0);
+        return;
+    }
+#endif
 
     switch (mspPassthroughMode) {
     case MSP_PASSTHROUGH_SERIAL_ID:
@@ -4369,6 +4381,10 @@ mspResult_e mspFcProcessCommand(mspDescriptor_t srcDesc, mspPacket_t *cmd, mspPa
         ret = MSP_RESULT_ACK;
     } else if ((ret = mspFcProcessOutCommandWithArg(srcDesc, cmdMSP, src, dst, mspPostProcessFn)) != MSP_RESULT_CMD_UNKNOWN) {
         /* ret */;
+#ifdef USE_HIL_SIH
+    } else if ((ret = hilSihMspCommand(srcDesc, cmdMSP, src, dst)) != MSP_RESULT_CMD_UNKNOWN) {
+        /* ret: MSP2_HIL_STATE, MSP2_HIL_CMD, MSP2_HIL_INFO */;
+#endif
     } else if (cmdMSP == MSP_SET_PASSTHROUGH) {
         mspFcSetPassthroughCommand(dst, src, mspPostProcessFn);
         ret = MSP_RESULT_ACK;

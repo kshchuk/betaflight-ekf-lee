@@ -129,6 +129,9 @@
 #include "telemetry/frsky_hub.h"
 #include "telemetry/ibus_shared.h"
 #include "telemetry/crsf_imu.h"
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
 #include "telemetry/telemetry.h"
 
 #include "settings.h"
@@ -1796,6 +1799,45 @@ const clivalue_t valueTable[] = {
     { "box_user_2_name", VAR_UINT8 | HARDWARE_VALUE | MODE_STRING, .config.string = { 1, MAX_BOX_USER_NAME_LENGTH, STRING_FLAGS_NONE }, PG_MODE_ACTIVATION_CONFIG, offsetof(modeActivationConfig_t, box_user_2_name) },
     { "box_user_3_name", VAR_UINT8 | HARDWARE_VALUE | MODE_STRING, .config.string = { 1, MAX_BOX_USER_NAME_LENGTH, STRING_FLAGS_NONE }, PG_MODE_ACTIVATION_CONFIG, offsetof(modeActivationConfig_t, box_user_3_name) },
     { "box_user_4_name", VAR_UINT8 | HARDWARE_VALUE | MODE_STRING, .config.string = { 1, MAX_BOX_USER_NAME_LENGTH, STRING_FLAGS_NONE }, PG_MODE_ACTIVATION_CONFIG, offsetof(modeActivationConfig_t, box_user_4_name) },
+#endif
+
+#ifdef USE_HIL_SIH
+// PG_HIL_SIH_CONFIG: the on-board model (names and SI units as whoop's bf_sitl.QuadModel: mass_kg = hil_mass_mg / 1e6, ...)
+    { "hil_mass_mg",            VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 5000, 65000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, massMg) },
+    { "hil_arm_um",             VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 10000, 65000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, armUm) },
+    { "hil_inertia_x",          VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 65000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, inertia[0]) },
+    { "hil_inertia_y",          VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 65000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, inertia[1]) },
+    { "hil_inertia_z",          VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 65000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, inertia[2]) },
+    { "hil_thrust_max_mn",      VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 10, 5000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, thrustMaxMn) },
+    { "hil_torque_ratio_um",    VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 30000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, torqueRatioUm) },
+    { "hil_motor_tau_us",       VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1000, 65000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, motorTauUs) },
+    { "hil_motor_tau_dn_us",    VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 65000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, motorTauDownUs) },
+    { "hil_drag_lin",           VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 5000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, dragLin) },
+    { "hil_drag_rot",           VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 10000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, dragRot) },
+    { "hil_props_out",          VAR_UINT8  | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, propsOut) },
+    { "hil_rotor_inertia",      VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 10000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, rotorInertia) },
+    { "hil_ground_effect",      VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, groundEffect) },
+    { "hil_prop_mm",            VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 20, 255 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, propDiameterMm) },
+    { "hil_cg_height_mm",       VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 0, 60 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, cgHeightMm) },
+    { "hil_friction",           VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, friction) },
+    { "hil_kv",                 VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1000, 60000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, kvRpm) },
+    { "hil_motor_vref",         VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 250, 450 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, vRefCv) },
+    { "hil_bat_mah",            VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 50, 10000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, batCapacityMah) },
+    { "hil_bat_cells",          VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 1, 6 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, batCells) },
+    { "hil_bat_mohm",           VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 2000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, batResistanceMohm) },
+    { "hil_bat_soc",            VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, batSoc) },
+    { "hil_avionics_ma",        VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 5000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, avionicsMa) },
+    { "hil_motor_eff",          VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 5, 100 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, motorEfficiency) },
+    { "hil_gyro_noise",         VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 20000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, gyroNoiseMdps) },
+    { "hil_acc_noise",          VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 50000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, accNoiseUg) },
+    { "hil_vib_gyro",           VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 10000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, vibGyro) },
+    { "hil_vib_acc",            VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 10000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, vibAcc) },
+    { "hil_seed",               VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 65535 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, seed) },
+    { "hil_rate_hz",            VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 250, 8000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, rateHz) },
+    { "hil_start_x_cm",         VAR_INT16  | MASTER_VALUE, .config.minmax = { -30000, 30000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, startXCm) },
+    { "hil_start_y_cm",         VAR_INT16  | MASTER_VALUE, .config.minmax = { -30000, 30000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, startYCm) },
+    { "hil_start_yaw_deg",      VAR_INT16  | MASTER_VALUE, .config.minmax = { -180, 180 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, startYawDeg) },
+    { "hil_vtx_pit",            VAR_UINT8  | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, vtxPit) },
 #endif
 };
 

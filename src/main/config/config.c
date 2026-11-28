@@ -400,7 +400,12 @@ static void validateAndFixConfig(void)
 #endif
 
 #ifdef USE_ADC
+#ifdef USE_HIL_SIH
+    // HIL: the battery lockout reads the real VBAT ADC whatever the battery meter source
+    adcConfigMutable()->vbat.enabled = true;
+#else
     adcConfigMutable()->vbat.enabled = (batteryConfig()->voltageMeterSource == VOLTAGE_METER_ADC);
+#endif
     adcConfigMutable()->current.enabled = (batteryConfig()->currentMeterSource == CURRENT_METER_ADC);
 
     // The FrSky D SPI RX sends RSSI_ADC_PIN (if configured) as A2

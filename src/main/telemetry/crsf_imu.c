@@ -252,6 +252,9 @@ uint8_t crsfImuStateFlags(void)
     if (!gyroIsCalibrationComplete()) {
         flags |= CRSF_IMU_FLAG_GYRO_NOT_READY;
     }
+#ifdef USE_HIL_SIH
+    flags |= CRSF_IMU_FLAG_SIM;
+#endif
     return flags;
 }
 

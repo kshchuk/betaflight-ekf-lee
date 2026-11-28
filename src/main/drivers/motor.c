@@ -42,6 +42,10 @@
 
 #include "sensors/battery.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #include "motor.h"
 
 static FAST_DATA_ZERO_INIT motorDevice_t *motorDevice;
@@ -304,6 +308,12 @@ void motorDevInit(const motorDevConfig_t *motorDevConfig, uint16_t idlePulse, ui
 {
     memset(motors, 0, sizeof(motors));
 
+#ifdef USE_HIL_SIH
+    // HIL-SIH: whatever the configuration, no motor output is ever initialised (no DShot or PWM timer, DMA or
+    // pin); this device only hands the mixer's output to the on-board model.
+    UNUSED(idlePulse);
+    motorDevice = hilSihMotorDevInit(motorDevConfig, motorCount);
+#else
     bool useUnsyncedPwm = motorDevConfig->useUnsyncedPwm;
 
     if (isMotorProtocolEnabled()) {
@@ -323,6 +333,7 @@ void motorDevInit(const motorDevConfig_t *motorDevConfig, uint16_t idlePulse, ui
         }
 #endif
     }
+#endif // USE_HIL_SIH
 
     if (motorDevice) {
         motorDevice->count = motorCount;

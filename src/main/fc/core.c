@@ -59,6 +59,10 @@
 #include "fc/runtime_config.h"
 #include "fc/stats.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #include "flight/failsafe.h"
 #include "flight/gps_rescue.h"
 
@@ -394,6 +398,13 @@ void updateArmingStatus(void)
         if (!isMotorProtocolEnabled()) {
             setArmingDisabled(ARMING_DISABLED_MOTOR_PROTOCOL);
         }
+
+#ifdef USE_HIL_SIH
+        // HIL: a real battery (VBAT above 2.5 V) latches MOTOR_PROTOCOL until reboot; HIL runs on USB power only
+        if (hilSihArmingBlocked()) {
+            setArmingDisabled(ARMING_DISABLED_MOTOR_PROTOCOL);
+        }
+#endif
 
         if (!isUsingSticksForArming()) {
             if (!IS_RC_MODE_ACTIVE(BOXARM)) {

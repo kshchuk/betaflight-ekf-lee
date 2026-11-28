@@ -94,6 +94,10 @@
 #include "fc/stats.h"
 #include "fc/tasks.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #include "flight/failsafe.h"
 #include "flight/imu.h"
 #include "flight/mixer.h"
@@ -712,10 +716,13 @@ void init(void)
 
 #ifdef USE_SERVOS
     servosInit();
+#ifndef USE_HIL_SIH
+    // HIL builds initialise no output stage at all
     if (isMixerUsingServos()) {
         //pwm_params.useChannelForwarding = featureIsEnabled(FEATURE_CHANNEL_FORWARDING);
         servoDevInit(&servoConfig()->dev);
     }
+#endif
     servosFilterInit();
 #endif
 
@@ -861,6 +868,10 @@ void init(void)
 #endif // VTX_CONTROL
 
     batteryInit(); // always needs doing, regardless of features.
+
+#ifdef USE_HIL_SIH
+    hilSihInit();   // the on-board model: after the sensors and the motor device
+#endif
 
 #ifdef USE_RCDEVICE
     rcdeviceInit();

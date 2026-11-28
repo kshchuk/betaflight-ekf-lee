@@ -84,6 +84,7 @@ PG_DECLARE(crsfImuConfig_t, crsfImuConfig);
 #define CRSF_IMU_FLAG_FC_DROPPED        (1 << 4)    // FC discarded at least one frame since the previous sent one
 #define CRSF_IMU_FLAG_ACCEL_SHIFT       5           // bits 5..6: crsfImuAccelMode_e
 #define CRSF_IMU_FLAG_ACCEL_MASK        (3 << CRSF_IMU_FLAG_ACCEL_SHIFT)
+#define CRSF_IMU_FLAG_SIM               (1 << 7)    // HIL-SIH build: the IMU data comes from the on-board simulation
 
 typedef struct crsfImuFrameData_s {
     uint16_t seq;

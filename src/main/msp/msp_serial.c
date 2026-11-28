@@ -601,6 +601,33 @@ int mspSerialPush(serialPortIdentifier_e port, uint8_t cmd, uint8_t *data, int d
 }
 
 
+#ifdef USE_HIL_SIH
+// HIL state stream: an unsolicited MSP v2 reply frame to the port the request came from. It never blocks: a frame
+// that does not fit into the transmit buffer is dropped (the USB VCP driver would otherwise wait for the host).
+int mspSerialPushV2NonBlocking(mspDescriptor_t desc, uint16_t cmd, const uint8_t *data, int datalen)
+{
+    for (int portIndex = 0; portIndex < MAX_MSP_PORT_COUNT; portIndex++) {
+        mspPort_t * const mspPort = &mspPorts[portIndex];
+        if (!mspPort->port || mspPort->descriptor != desc) {
+            continue;
+        }
+        const int frameLength = 3 + (int)sizeof(mspHeaderV2_t) + datalen + 1;
+        if ((int)serialTxBytesFree(mspPort->port) < frameLength) {
+            return 0;
+        }
+        mspPacket_t push = {
+            .buf = { .ptr = (uint8_t *)data, .end = (uint8_t *)data + datalen, },
+            .cmd = cmd,
+            .flags = 0,
+            .result = 0,
+            .direction = MSP_DIRECTION_REPLY,
+        };
+        return mspSerialEncode(mspPort, &push, MSP_V2_NATIVE);
+    }
+    return 0;
+}
+#endif
+
 uint32_t mspSerialTxBytesFree(void)
 {
     uint32_t ret = UINT32_MAX;

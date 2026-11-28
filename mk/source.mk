@@ -204,6 +204,18 @@ COMMON_SRC = \
             io/vtx_msp.c \
             cms/cms_menu_vtx_msp.c
 
+# HIL-SIH build (OPTIONS=USE_HIL_SIH or EXTRA_FLAGS=-DUSE_HIL_SIH): physics on the flight controller, motor outputs
+# never initialised. Without the option the source list, and so the flight build, is unchanged.
+ifneq ($(filter USE_HIL_SIH,$(OPTIONS))$(findstring -DUSE_HIL_SIH,$(EXTRA_FLAGS)),)
+COMMON_SRC += \
+            hil/hil_sih.c \
+            hil/hil_sih_model.c \
+            hil/hil_sih_proto.c
+HIL_SIH_SPEED_SRC = \
+            hil/hil_sih.c \
+            hil/hil_sih_model.c
+endif
+
 ifneq ($(SIMULATOR_BUILD),yes)
 
 COMMON_SRC += \
@@ -347,6 +359,7 @@ SPEED_OPTIMISED_SRC := $(SPEED_OPTIMISED_SRC) \
             sensors/boardalignment.c \
             sensors/gyro.c \
             telemetry/crsf_imu.c \
+            $(HIL_SIH_SPEED_SRC) \
             $(CMSIS_SRC) \
             $(DEVICE_STDPERIPH_SRC) \
 

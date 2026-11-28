@@ -37,6 +37,10 @@
 #include "sensors/acceleration_init.h"
 #include "sensors/boardalignment.h"
 
+#ifdef USE_HIL_SIH
+#include "hil/hil_sih.h"
+#endif
+
 #include "acceleration.h"
 
 FAST_DATA_ZERO_INIT acc_t acc;                       // acc access functions
@@ -52,9 +56,16 @@ void accUpdate(timeUs_t currentTimeUs)
 {
     UNUSED(currentTimeUs);
 
+#ifdef USE_HIL_SIH
+    hilSihVirtualAccReady();    // SITL: the virtual accelerometer's samples come from the on-board model
+#endif
     if (!acc.dev.readFn(&acc.dev)) {
         return;
     }
+#ifdef USE_HIL_SIH
+    // HIL: the on-board model's sample replaces the sensor's before anything uses it
+    hilSihOverrideAcc(&acc.dev);
+#endif
     acc.isAccelUpdatedAtLeastOnce = true;
 
     for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
