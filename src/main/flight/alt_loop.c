@@ -47,7 +47,7 @@ PG_REGISTER_WITH_RESET_TEMPLATE(altLoopConfig_t, altLoopConfig, PG_ALT_LOOP_CONF
 
 PG_RESET_TEMPLATE(altLoopConfig_t, altLoopConfig,
     .enabled = 1,
-    .accNoise = 35,
+    .accNoise = 20,
     .biasNoise = 50,
     .fixSigmaMm = 15,
     .fixGate = 5,

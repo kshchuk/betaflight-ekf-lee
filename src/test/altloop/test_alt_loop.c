@@ -147,6 +147,7 @@ typedef struct {
     float hover;
     int liftoffs, touchdowns;
     float liftoffT, touchdownT, trueLiftT;
+    float zPeakTakeoff;
     bool disarmed;
     float disarmT;
     float zAtEnd;
@@ -212,6 +213,9 @@ static simResult_t runSim(const simCfg_t *s)
         }
         if (!armed) {
             thrCmd = 0.0f;
+        }
+        if (t < s->holdFrom && z > r.zPeakTakeoff) {
+            r.zPeakTakeoff = z;
         }
         if (r.trueLiftT == 0.0f && z > 0.003f) {
             r.trueLiftT = t;
@@ -335,8 +339,10 @@ static void testHold(float thrExpo)
     printf("hold (expo %.1f): z %.4f sd %.4f max|err| %.4f est err rms %.4f hover %.3f liftoff %.2f s, %d liftoffs, %d touchdowns\n",
            thrExpo, r.zMean, r.zSd, r.zMax, r.estErrSd, r.hover, r.liftoffT, r.liftoffs, r.touchdowns);
     CHECK(r.liftoffs == 1, "one lift-off (%d)", r.liftoffs);
-    CHECK(r.liftoffT >= r.trueLiftT && r.liftoffT < r.trueLiftT + 0.3f, "lift-off detected %.0f ms after the real one",
+    // the camera confirms the lift-off: its 85-180 ms delay plus two fixes 2 cm up
+    CHECK(r.liftoffT >= r.trueLiftT && r.liftoffT < r.trueLiftT + 0.6f, "lift-off detected %.0f ms after the real one",
           1000.0f * (r.liftoffT - r.trueLiftT));
+    CHECK(r.zPeakTakeoff < 0.33f + 0.08f, "take-off overshoot: peak %.3f m", r.zPeakTakeoff);
     CHECK(r.touchdowns == 0, "no touchdown in the hold (%d)", r.touchdowns);
     CHECK(fabsf(r.zMean - 0.33f) < 0.01f, "hold 0.33 m: mean %.4f", r.zMean);
     CHECK(r.zSd <= 0.02f, "z sd %.4f <= 0.02", r.zSd);

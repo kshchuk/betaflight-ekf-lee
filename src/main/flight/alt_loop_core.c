@@ -47,7 +47,7 @@ static float maxf(float a, float b) { return a > b ? a : b; }
 void altLoopParamsDefaults(altLoopParams_t *p)
 {
     memset(p, 0, sizeof(*p));
-    p->accNoise = 0.35f;
+    p->accNoise = 0.2f;
     p->biasNoise = 0.05f;
     p->biasTakeoffSigma = 0.3f;
     p->fixSigma = 0.015f;
@@ -74,11 +74,12 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->takeoffDz = 0.08f;
     p->takeoffRamp = 0.6f;
     p->takeoffStart = 0.6f;
-    p->takeoffZuptFrac = 0.8f;
+    p->takeoffRampSlow = 0.15f;
+    p->takeoffSlowFrac = 0.9f;
     p->liftoffThrFrac = 0.7f;
-    p->liftoffDz = 0.03f;
-    p->liftoffVz = 0.10f;
-    p->liftoffTime = 0.03f;
+    p->zuptBiasFrac = 0.9f;
+    p->accThrKSigma = 1.5f;
+    p->liftoffDz = 0.02f;
     p->landVz = 0.25f;
     p->landThrFrac = 0.8f;
     p->landVzTol = 0.08f;
@@ -135,6 +136,11 @@ void altLoopEstPredict(altLoopEst_t *e, const altLoopParams_t *p, float accUp, f
     e->P[1][0] += qa * dt * dt * 0.5f;
     e->P[1][1] += qa * dt;
     e->P[2][2] += sq(p->biasNoise) * dt;
+    // the offset model is only so good: the bias wanders with the (slow) throttle above the knee
+    e->thrSlow += (throttle - e->thrSlow) * dt / (0.3f + dt);
+    const float off = maxf(0.0f, e->thrSlow - p->accThrKnee);
+    e->P[2][2] += sq(p->accThrKSigma) * fabsf(off - e->offPrev);
+    e->offPrev = off;
 
     e->head = (e->head + 1) & HIST_MASK;
     e->histZ[e->head] = e->x[0];
@@ -174,7 +180,8 @@ static void estCorrect(altLoopEst_t *e, const float dx[3], int j)
 }
 
 // scalar update of component m; returns false when gated out (gate <= 0: no gate)
-static bool estUpdate(altLoopEst_t *e, int m, float innov, float R, float gate, float dx[3])
+// (freezeBias: the bias is left alone, a consider-style update)
+static bool estUpdate(altLoopEst_t *e, int m, float innov, float R, float gate, bool freezeBias, float dx[3])
 {
     const float S = e->P[m][m] + R;
     if (gate > 0.0f && sq(innov) > sq(gate) * S) {
@@ -184,12 +191,19 @@ static bool estUpdate(altLoopEst_t *e, int m, float innov, float R, float gate, 
     for (int i = 0; i < 3; i++) {
         K[i] = e->P[i][m] / S;
         Pm[i] = e->P[m][i];
-        dx[i] = K[i] * innov;
+    }
+    if (freezeBias) {
+        K[2] = 0.0f;
     }
     for (int i = 0; i < 3; i++) {
+        dx[i] = K[i] * innov;
         for (int j = 0; j < 3; j++) {
             e->P[i][j] -= K[i] * Pm[j];
         }
+    }
+    if (freezeBias) {
+        e->P[2][0] = e->P[0][2];
+        e->P[2][1] = e->P[1][2];
     }
     return true;
 }
@@ -199,10 +213,10 @@ static void estClampBias(altLoopEst_t *e, const altLoopParams_t *p)
     e->x[2] = clampf(e->x[2], -p->biasMax, p->biasMax);
 }
 
-static void estZupt(altLoopEst_t *e, const altLoopParams_t *p)
+static void estZupt(altLoopEst_t *e, const altLoopParams_t *p, bool freezeBias)
 {
     float dx[3];
-    if (e->count && estUpdate(e, 1, -e->x[1], sq(p->zuptSigma), 0.0f, dx)) {
+    if (e->count && estUpdate(e, 1, -e->x[1], sq(p->zuptSigma), 0.0f, freezeBias, dx)) {
         estCorrect(e, dx, e->head);
         estClampBias(e, p);
     }
@@ -333,6 +347,12 @@ bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, 
         return false;
     }
     e->lastFixDelay = (int32_t)(nowUs - captureUs) * 1e-6f;
+    // lift-off evidence from the camera itself (the estimate is held on the floor until lift-off)
+    if (c->state == ALT_STATE_TAKEOFF && z - c->zGround > p->liftoffDz) {
+        c->fixAbove++;
+    } else {
+        c->fixAbove = 0;
+    }
     const float innov = z - e->histZ[j];
     e->lastInnov = innov;
     float dx[3] = { innov, 0.0f, 0.0f };
@@ -348,7 +368,7 @@ bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, 
         e->fused++;
         return true;
     }
-    if (!estUpdate(e, 0, innov, R, p->fixGate, dx)) {
+    if (!estUpdate(e, 0, innov, R, p->fixGate, false, dx)) {
         e->rejected++;
         e->rejectRun++;
         return false;
@@ -371,7 +391,7 @@ static void setState(altLoopCore_t *c, altLoopState_e s)
     c->state = s;
     c->stateTime = 0.0f;
     c->contactTime = 0.0f;
-    c->liftTime = 0.0f;
+    c->fixAbove = 0;
     c->impactTime = 0.0f;
 }
 
@@ -457,8 +477,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
 
     // failsafe causes, latched until disengaged
     if (c->state != ALT_STATE_OFF) {
-        const bool airborne = c->state == ALT_STATE_FLY || c->state == ALT_STATE_LAND ||
-                              (c->state == ALT_STATE_TAKEOFF && c->liftTime > 0.0f);
+        const bool airborne = c->state == ALT_STATE_FLY || c->state == ALT_STATE_LAND;
         if (!cmdOk) {
             c->failsafe |= ALT_FS_CMD;
         }
@@ -471,11 +490,12 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
     }
 
     // zero climb rate while on the floor
-    const bool onFloor = c->state == ALT_STATE_GROUND ||
-                         (c->state == ALT_STATE_OFF && !in->armed) ||
-                         (c->state == ALT_STATE_TAKEOFF && c->thrOut < p->takeoffZuptFrac * c->hover.thr);
+    // zero climb rate while on the floor, through the take-off until the camera sees the lift-off; near hover
+    // thrust the bias is left alone (a lift-off the camera has not seen yet must not become bias)
+    const bool onFloor = c->state == ALT_STATE_GROUND || c->state == ALT_STATE_TAKEOFF ||
+                         (c->state == ALT_STATE_OFF && !in->armed);
     if (onFloor) {
-        estZupt(e, p);
+        estZupt(e, p, c->state == ALT_STATE_TAKEOFF && c->thrOut > p->zuptBiasFrac * c->hover.thr);
     }
 
     switch (c->state) {
@@ -505,22 +525,19 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             break;
         }
         const float cap = p->thrMax < 1.5f * c->hover.thr ? p->thrMax : 1.5f * c->hover.thr;
-        c->thrOut = clampf(c->thrOut + p->takeoffRamp * c->hover.thr * dt, 0.0f, cap);
+        const float ramp = c->thrOut < p->takeoffSlowFrac * c->hover.thr ? p->takeoffRamp : p->takeoffRampSlow;
+        c->thrOut = clampf(c->thrOut + ramp * c->hover.thr * dt, 0.0f, cap);
         const bool rpmOk = c->rpmHover <= 0.0f || p->rpmLiftFrac <= 0.0f || in->rpm <= 0.0f ||
                            in->rpm >= p->rpmLiftFrac * c->rpmHover;
         // no lift-off is possible far below hover thrust: that keeps a drifting estimate from faking one
         const bool thrustOk = c->thrOut >= p->liftoffThrFrac * c->hover.thr;
-        if (e->x[0] - c->zGround > p->liftoffDz && e->x[1] > p->liftoffVz && rpmOk && thrustOk) {
-            c->liftTime += dt;
-        } else {
-            c->liftTime = 0.0f;
-        }
-        if (c->liftTime >= p->liftoffTime) {
+        if (c->fixAbove >= 2 && rpmOk && thrustOk) {
             const float vzSp = vzForZ(c, c->cmdZRef, c->cmdVzFf);
             bumpless(c, c->thrOut, in->cosTilt, vzSp);
             // the bias learnt on the floor was at idle and the accelerometer offset model is only so good at
             // flight throttle: let the bias move again
             e->P[2][2] = maxf(e->P[2][2], sq(p->biasTakeoffSigma));
+            e->P[1][1] = maxf(e->P[1][1], sq(0.3f));     // it has been climbing for a while: let the fixes say how fast
             c->liftoffs++;
             setState(c, ALT_STATE_FLY);
         } else {

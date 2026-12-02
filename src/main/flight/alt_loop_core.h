@@ -80,6 +80,7 @@ typedef struct altLoopParams_s {
     float zuptSigma;        // m/s: zero climb rate on the ground
     float accThrK;          // m/s^2 the accelerometer reads low per unit throttle above accThrKnee
     float accThrKnee;       // throttle
+    float accThrKSigma;     // m/s^2 per unit throttle: uncertainty of accThrK (bias noise per throttle change)
     float biasMax;          // m/s^2
     // hover thrust
     float hoverInit;
@@ -98,11 +99,11 @@ typedef struct altLoopParams_s {
     float takeoffDz;        // m: a setpoint this far above the floor starts a take-off
     float takeoffRamp;      // throttle per second (relative to hover) while waiting for lift-off
     float takeoffStart;     // ramp start, fraction of hover
-    float takeoffZuptFrac;  // zero climb rate is fused while the ramp is below this fraction of hover
+    float takeoffRampSlow;  // ...above takeoffSlowFrac of hover
+    float takeoffSlowFrac;
+    float zuptBiasFrac;     // above this fraction of hover the floor's zero climb rate no longer moves the bias
     float liftoffThrFrac;   // lift-off needs at least this fraction of hover thrust
-    float liftoffDz;        // m above the floor
-    float liftoffVz;        // m/s
-    float liftoffTime;      // s
+    float liftoffDz;        // m: two fixes this far above the floor are a lift-off
     float landVz;           // m/s: landing descent rate
     float landThrFrac;      // touchdown: thrust below this fraction of hover...
     float landVzTol;        // ...while |vz| below this...
@@ -139,6 +140,8 @@ typedef struct altLoopEst_s {
     float lastFixDelay;     // s
     uint16_t fused, rejected;
     uint8_t rejectRun;
+    float thrSlow;          // throttle, 0.3 s low-pass
+    float offPrev;
 } altLoopEst_t;
 
 typedef struct altLoopHover_s {
@@ -173,7 +176,7 @@ typedef struct altLoopCore_s {
     float zGround;
     float stateTime;        // s in the current state
     float contactTime;      // s of ground contact
-    float liftTime;         // s of lift-off evidence
+    uint8_t fixAbove;       // consecutive fixes above the floor during the take-off
     float impactTime;       // s left in the window after an impact
     float accImpactLpf;     // m/s^2: 10 ms mean of the corrected vertical acceleration
     float vzSlow;           // m/s: 50 ms mean climb rate (before an impact)
