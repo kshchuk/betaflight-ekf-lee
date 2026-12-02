@@ -52,6 +52,8 @@
 #define G                   ALT_LOOP_GRAVITY
 #define HIST_MASK           (ALT_LOOP_HIST_LEN - 1)
 #define YAW_REJECT_RESET    8
+#define POS_REJECT_RESET    8           // alt_loop_core's REJECT_RUN_RESET: the next fix resets the axis
+#define POS_REJECT_LEVEL    3           // consecutive gated fixes on an axis: the estimate is not trusted, level
 #define DEG                 0.017453293f
 
 static float sq(float x) { return x * x; }
@@ -310,6 +312,12 @@ void posLoopCoreFix(posLoopCore_t *c, altLoopCore_t *alt, const float pos[3], bo
             e->initialised = false;
             e->P[1][1] = maxf(e->P[1][1], sq(0.5f));
         }
+        if (e->rejectRun >= POS_REJECT_RESET) {
+            // the fixes have disagreed for a while: the reset takes the fix's position; let the velocity and the bias
+            // follow the next fixes too (a reset with a wrong velocity would run off again)
+            e->P[1][1] = maxf(e->P[1][1], sq(0.5f));
+            e->P[2][2] = maxf(e->P[2][2], sq(0.5f));
+        }
         altLoopEstFuse(e, &c->estP, pos[i], captureUs, sigma, nowUs);
     }
     if (alt) {
@@ -392,8 +400,10 @@ void posLoopCoreUpdate(posLoopCore_t *c, altLoopCore_t *alt, const posLoopInput_
 
     // engagement
     const bool cmdOk = c->cmdSeen && (int32_t)(in->nowUs - c->cmdRxUs) < (int32_t)(p->cmdTimeout * 1e6f);
+    // an estimate the fixes keep rejecting is not flown on (ANGLE levels it until the fixes reset it)
     const bool fixOk = c->est[0].initialised && c->est[1].initialised &&
-                       (int32_t)(in->nowUs - c->est[0].lastFixUs) < (int32_t)(p->fixTimeout * 1e6f);
+                       (int32_t)(in->nowUs - c->est[0].lastFixUs) < (int32_t)(p->fixTimeout * 1e6f) &&
+                       c->est[0].rejectRun < POS_REJECT_LEVEL && c->est[1].rejectRun < POS_REJECT_LEVEL;
     bool engaged = c->cmdEngage && in->armed && in->modeOk && altLoopCoreActive(alt) && !c->released;
     if (engaged && in->stick > p->stickRelease) {
         c->released = true;         // the pilot's sticks: roll, pitch and yaw are theirs until the host re-engages
