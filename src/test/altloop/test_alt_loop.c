@@ -1,0 +1,400 @@
+/*
+ * Host tests of the on-board vertical channel (src/main/flight/alt_loop_core.c): make -C src/test/altloop
+ *
+ * Unit checks of the estimator's delayed fusion and the hover thrust filter, then closed-loop runs against a 1-D
+ * whoop: thrust ~ (motor output)^2, 20 ms motor lag, a floor, an accelerometer that reads low by 7.2 m/s^2 per unit
+ * throttle above 0.31 plus vibration noise, vision fixes 60-120 ms late and a 25-60 ms host link that batches two
+ * fixes per 50 ms frame (as pclink does).
+ */
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "flight/alt_loop_core.h"
+
+static int failures, checks;
+
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+    printf(__VA_ARGS__); printf("\n"); } else if (verbose) { printf("ok   "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static bool verbose;
+static uint64_t rng = 88172645463325252ull;
+
+static double urand(void)
+{
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return (double)(rng >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static float grand(void)
+{
+    const double u1 = urand() + 1e-12, u2 = urand();
+    return (float)(sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2));
+}
+
+/* ------------------------------------------------------------ unit checks */
+
+static void testDelayedFix(void)
+{
+    altLoopParams_t p;
+    altLoopParamsDefaults(&p);
+    p.accThrK = 0.0f;
+    altLoopCore_t c;
+    altLoopCoreInit(&c, &p);
+    // climb at a steady 0.5 m/s from 1 m with a perfect accelerometer; the filter starts at z = 0, vz = 0
+    const float dt = 0.002f;
+    uint32_t t = 1000000;
+    float zTrue = 1.0f;
+    for (int i = 0; i < 100; i++) {
+        t += 2000;
+        zTrue += 0.5f * dt;
+        altLoopEstPredict(&c.est, &p, 0.0f, 0.0f, dt, t);
+    }
+    // a fix 150 ms old, of the true height then
+    const uint32_t cap = t - 150000;
+    const float zCap = zTrue - 0.5f * 0.150f;
+    CHECK(altLoopCoreFix(&c, zCap, cap, 0.01f, t), "first fix taken");
+    // first fix resets the height at the capture time and carries it forward (vz still unknown: 0)
+    CHECK(fabsf(c.est.x[0] - zCap) < 1e-4f, "first fix resets height at capture time (%.4f vs %.4f)", c.est.x[0], zCap);
+    // feed late fixes for 2 s: the present height and climb rate converge
+    for (int i = 0; i < 1000; i++) {
+        t += 2000;
+        zTrue += 0.5f * dt;
+        altLoopEstPredict(&c.est, &p, 0.0f, 0.0f, dt, t);
+        if (i % 15 == 0) {
+            altLoopCoreFix(&c, zTrue - 0.5f * 0.150f, t - 150000, 0.01f, t);
+        }
+    }
+    CHECK(fabsf(c.est.x[0] - zTrue) < 0.01f, "present height from 150 ms old fixes: err %.4f m", c.est.x[0] - zTrue);
+    CHECK(fabsf(c.est.x[1] - 0.5f) < 0.03f, "climb rate from late fixes: %.3f m/s", c.est.x[1]);
+    CHECK(altLoopCoreFix(&c, 0.0f, t - 400000, 0.01f, t) == false, "fix older than the history rejected");
+}
+
+static void testBias(void)
+{
+    altLoopParams_t p;
+    altLoopParamsDefaults(&p);
+    altLoopCore_t c;
+    altLoopCoreInit(&c, &p);
+    // hovering still at 0.5 m, throttle 0.40, accelerometer reads 7.2 * 0.09 low plus a 0.3 m/s^2 offset
+    uint32_t t = 1000000;
+    double sz = 0, svz = 0;
+    for (int i = 0; i < 5000; i++) {
+        t += 2000;
+        const float meas = -7.2f * (0.40f - 0.31f) + 0.3f + 0.5f * grand();
+        altLoopEstPredict(&c.est, &p, meas, 0.40f, 0.002f, t);
+        if (i % 15 == 0) {
+            altLoopCoreFix(&c, 0.5f + 0.01f * grand(), t - 100000, 0.0f, t);
+        }
+        if (i >= 4500) {
+            sz += c.est.x[0] / 500.0;
+            svz += c.est.x[1] / 500.0;
+        }
+    }
+    if (verbose) {
+        printf("bias test: z %.4f vz %.4f b %.4f P %.2e %.2e %.2e\n", c.est.x[0], c.est.x[1], c.est.x[2], c.est.P[0][0],
+               c.est.P[1][1], c.est.P[2][2]);
+    }
+    CHECK(fabsf(c.est.x[2] - 0.3f) < 0.05f, "accelerometer bias learnt: %.3f (0.3)", c.est.x[2]);
+    CHECK(fabs(sz - 0.5) < 0.01 && fabs(svz) < 0.03, "still at 0.5 m (last 1 s mean): z %.3f vz %.3f", sz, svz);
+}
+
+static void testHover(void)
+{
+    altLoopParams_t p;
+    altLoopParamsDefaults(&p);
+    p.thrExpo = 2.0f;
+    altLoopHover_t h = { .thr = 0.30f, .var = 0.01f, .accVar = 5.0f };
+    // true hover 0.42: at thrust T the acceleration is g((T/0.42)^2 - 1)
+    for (int i = 0; i < 1500; i++) {
+        const float T = 0.42f + 0.03f * sinf(i * 0.05f);
+        const float a = 9.80665f * (powf(T / 0.42f, 2.0f) - 1.0f) + 0.8f * grand();
+        altLoopHoverFuse(&h, &p, a, T, 0.02f);
+    }
+    CHECK(fabsf(h.thr - 0.42f) < 0.01f, "hover thrust learnt from a 0.30 guess: %.3f (0.42)", h.thr);
+}
+
+/* -------------------------------------------------------- closed loop sim */
+
+typedef struct {
+    float hoverTrue;        // motor output that hovers
+    float accK, accKnee;    // accelerometer offset
+    float accNoise;         // m/s^2 per 1 kHz sample
+    float accBias;
+    float accVib;           // m/s^2: motor vibration amplitude (470 Hz)
+    float visLatMin, visLatMax;     // s
+    float linkMin, linkMax;         // s
+    float visSigma;
+    float visRate;          // Hz
+    float visLossAt;        // s: vision stops (0 = never)
+    float cmdLossAt;        // s: host stops (0 = never)
+    float landAt;           // s: host commands landing (0 = never)
+    float zRef;
+    float duration;
+    float holdFrom, holdTo; // statistics window
+    float thrExpo;          // controller's model
+} simCfg_t;
+
+typedef struct {
+    float zMean, zSd, zMax;
+    float estErrSd;
+    float hover;
+    int liftoffs, touchdowns;
+    float liftoffT, touchdownT, trueLiftT;
+    bool disarmed;
+    float disarmT;
+    float zAtEnd;
+    uint8_t stateEnd;
+    bool falseTouchdown;
+} simResult_t;
+
+#define MAXQ 64
+typedef struct { float t; float z; uint32_t capUs; } fix_t;
+
+static simResult_t runSim(const simCfg_t *s)
+{
+    altLoopParams_t p;
+    altLoopParamsDefaults(&p);
+    p.thrExpo = s->thrExpo;
+    altLoopCore_t c;
+    altLoopCoreInit(&c, &p);
+
+    simResult_t r;
+    memset(&r, 0, sizeof(r));
+    const double dtSim = 0.001;
+    float z = 0.0f, vz = 0.0f, motor = 0.0f, thrCmd = 0.0f;
+    bool armed = true;
+    fix_t visQ[MAXQ];          // fixes the Mac has (captured, waiting for the vision latency)
+    int visN = 0;
+    // host frames in flight: fixes + setpoint, delivered after the link delay
+    typedef struct { float tDeliver; int nFix; fix_t fix[2]; bool engage, land; float zRef; } frame_t;
+    frame_t link[MAXQ];
+    int linkN = 0;
+    fix_t ready[2];
+    int readyN = 0;
+    double nextVis = 0.5, nextFrame = 0.5;
+    float accSum = 0;
+    int accN = 0;
+    double sumZ = 0, sumZ2 = 0, sumE2 = 0;
+    int nStat = 0;
+    const uint32_t t0Us = 5000000;
+
+    for (long k = 0; k * dtSim < s->duration; k++) {
+        const float t = (float)(k * dtSim);
+        const uint32_t nowUs = t0Us + (uint32_t)(k * 1000);
+        // plant
+        motor += (thrCmd - motor) * (float)(dtSim / (0.02 + dtSim));
+        const float a = 9.80665f * (powf(motor / s->hoverTrue, 2.0f) - 1.0f);
+        float sf;
+        if (z <= 0.0f && a <= 0.0f) {
+            sf = 9.80665f;
+            if (vz < 0.0f) {
+                sf += -vz / (float)dtSim * 0.2f;       // a soft impact: spread over ~5 samples
+            }
+            vz = vz < 0.0f ? vz * 0.8f : 0.0f;
+            if (fabsf(vz) < 0.01f) {
+                vz = 0.0f;
+            }
+            z = 0.0f;
+        } else {
+            vz += a * (float)dtSim;
+            z += vz * (float)dtSim;
+            sf = a + 9.80665f;
+            if (z < 0.0f) {
+                z = 0.0f;
+            }
+        }
+        if (!armed) {
+            thrCmd = 0.0f;
+        }
+        if (r.trueLiftT == 0.0f && z > 0.003f) {
+            r.trueLiftT = t;
+        }
+        const float meas = sf - s->accK * fmaxf(0.0f, motor - s->accKnee) + s->accBias + s->accNoise * grand()
+                           + s->accVib * sinf((float)(2.0 * M_PI * 470.0 * k * dtSim));
+        accSum += meas - 9.80665f;
+        accN++;
+
+        // vision capture
+        if (t >= nextVis && (s->visLossAt <= 0 || t < s->visLossAt) && visN < MAXQ) {
+            const float lat = s->visLatMin + (float)urand() * (s->visLatMax - s->visLatMin);
+            visQ[visN++] = (fix_t){ t + lat, z + s->visSigma * grand(), nowUs + (uint32_t)(2000 * grand()) };
+            nextVis += 1.0 / s->visRate;
+        }
+        // fixes become available to the Mac
+        for (int i = 0; i < visN;) {
+            if (visQ[i].t <= t) {
+                if (readyN == 2) {
+                    ready[0] = ready[1];
+                    readyN = 1;
+                }
+                ready[readyN++] = visQ[i];
+                visQ[i] = visQ[--visN];
+            } else {
+                i++;
+            }
+        }
+        // the Mac sends a frame every 50 ms
+        if (t >= nextFrame && (s->cmdLossAt <= 0 || t < s->cmdLossAt) && linkN < MAXQ) {
+            frame_t f = { 0 };
+            f.tDeliver = t + s->linkMin + (float)urand() * (s->linkMax - s->linkMin);
+            f.nFix = readyN;
+            memcpy(f.fix, ready, sizeof(ready));
+            readyN = 0;
+            f.engage = true;
+            f.land = s->landAt > 0 && t >= s->landAt;
+            f.zRef = s->zRef;
+            link[linkN++] = f;
+            nextFrame += 0.05;
+        }
+        for (int i = 0; i < linkN;) {
+            if (link[i].tDeliver <= t) {
+                altLoopCoreCommand(&c, link[i].engage, link[i].land, link[i].zRef, 0.0f, nowUs);
+                for (int j = 0; j < link[i].nFix; j++) {
+                    altLoopCoreFix(&c, link[i].fix[j].z, link[i].fix[j].capUs, 0.0f, nowUs);
+                }
+                link[i] = link[--linkN];
+            } else {
+                i++;
+            }
+        }
+        // controller at 500 Hz
+        if (k % 2 == 1) {
+            const altLoopInput_t in = {
+                .dt = 0.002f, .nowUs = nowUs, .accUp = accSum / accN, .cosTilt = 1.0f,
+                .throttleRx = 0.0f, .rpm = 0.0f, .armed = armed, .modeOk = true, .rxFailsafe = false,
+            };
+            accSum = 0;
+            accN = 0;
+            const uint16_t lo = c.liftoffs, td = c.touchdowns;
+            const float out = altLoopCoreUpdate(&c, &in);
+            thrCmd = altLoopCoreActive(&c) ? out : 0.0f;
+            if (c.liftoffs != lo) {
+                r.liftoffT = t;
+            }
+            if (c.touchdowns != td) {
+                r.touchdownT = t;
+                if (z > 0.02f) {
+                    r.falseTouchdown = true;
+                }
+            }
+            if (getenv("ALT_TRACE") && k % 100 == 1 && t > 11.5f && t < 16.0f) {
+                printf("t %.2f z %.3f vz %.3f | est z %.3f vz %.3f b %.2f | st %d fl 0x%02x fs %d thr %.3f hov %.3f integ %.2f ct %.2f\n",
+                       t, z, vz, c.est.x[0], c.est.x[1], c.est.x[2], c.state, c.flags, c.failsafe, c.thrOut,
+                       c.hover.thr, c.integ, c.contactTime);
+            }
+            if (c.disarmRequest && armed) {
+                armed = false;
+                r.disarmed = true;
+                r.disarmT = t;
+            }
+            if (t >= s->holdFrom && t < s->holdTo) {
+                sumZ += z;
+                sumZ2 += (double)z * z;
+                sumE2 += (double)(c.est.x[0] - z) * (c.est.x[0] - z);
+                nStat++;
+                if (fabsf(z - s->zRef) > r.zMax) {
+                    r.zMax = fabsf(z - s->zRef);
+                }
+            }
+        }
+    }
+    if (nStat) {
+        r.zMean = (float)(sumZ / nStat);
+        r.zSd = (float)sqrt(fmax(0.0, sumZ2 / nStat - (sumZ / nStat) * (sumZ / nStat)));
+        r.estErrSd = (float)sqrt(sumE2 / nStat);
+    }
+    r.hover = c.hover.thr;
+    r.liftoffs = c.liftoffs;
+    r.touchdowns = c.touchdowns;
+    r.zAtEnd = z;
+    r.stateEnd = c.state;
+    return r;
+}
+
+static simCfg_t baseCfg(void)
+{
+    return (simCfg_t){
+        .hoverTrue = 0.42f, .accK = 9.0f, .accKnee = 0.29f, .accNoise = 1.5f, .accBias = 0.2f, .accVib = 5.0f,
+        .visLatMin = 0.06f, .visLatMax = 0.12f, .linkMin = 0.025f, .linkMax = 0.06f, .visSigma = 0.01f,
+        .visRate = 30.0f, .zRef = 0.33f, .duration = 40.0f, .holdFrom = 8.0f, .holdTo = 38.0f, .thrExpo = 1.0f,
+    };
+}
+
+static void testHold(float thrExpo)
+{
+    simCfg_t s = baseCfg();
+    s.thrExpo = thrExpo;
+    const simResult_t r = runSim(&s);
+    printf("hold (expo %.1f): z %.4f sd %.4f max|err| %.4f est err rms %.4f hover %.3f liftoff %.2f s, %d liftoffs, %d touchdowns\n",
+           thrExpo, r.zMean, r.zSd, r.zMax, r.estErrSd, r.hover, r.liftoffT, r.liftoffs, r.touchdowns);
+    CHECK(r.liftoffs == 1, "one lift-off (%d)", r.liftoffs);
+    CHECK(r.liftoffT >= r.trueLiftT && r.liftoffT < r.trueLiftT + 0.3f, "lift-off detected %.0f ms after the real one",
+          1000.0f * (r.liftoffT - r.trueLiftT));
+    CHECK(r.touchdowns == 0, "no touchdown in the hold (%d)", r.touchdowns);
+    CHECK(fabsf(r.zMean - 0.33f) < 0.01f, "hold 0.33 m: mean %.4f", r.zMean);
+    CHECK(r.zSd <= 0.02f, "z sd %.4f <= 0.02", r.zSd);
+    CHECK(fabsf(r.hover - 0.42f) < 0.03f, "hover thrust %.3f (0.42)", r.hover);
+}
+
+static void testLand(void)
+{
+    simCfg_t s = baseCfg();
+    s.duration = 20.0f;
+    s.landAt = 12.0f;
+    s.holdFrom = 8.0f;
+    s.holdTo = 12.0f;
+    const simResult_t r = runSim(&s);
+    printf("land: touchdown at %.2f s (land from 12.0), state %d, z %.3f, false %d\n", r.touchdownT, r.stateEnd,
+           r.zAtEnd, r.falseTouchdown);
+    CHECK(r.touchdowns == 1 && !r.falseTouchdown, "one real touchdown (%d)", r.touchdowns);
+    CHECK(r.touchdownT > 12.5f && r.touchdownT < 15.0f, "touchdown %.2f s after the land command", r.touchdownT - 12.0f);
+    CHECK(r.stateEnd == ALT_STATE_GROUND && r.zAtEnd < 1e-3f, "on the ground, GROUND");
+}
+
+static void testVisionLoss(void)
+{
+    simCfg_t s = baseCfg();
+    s.duration = 20.0f;
+    s.visLossAt = 12.0f;
+    s.holdFrom = 8.0f;
+    s.holdTo = 12.0f;
+    const simResult_t r = runSim(&s);
+    printf("vision loss at 12 s: touchdown %.2f s, disarmed %d at %.2f s, z %.3f\n", r.touchdownT, r.disarmed,
+           r.disarmT, r.zAtEnd);
+    CHECK(r.touchdowns == 1 && !r.falseTouchdown, "failsafe landing touched down once");
+    CHECK(r.disarmed && r.disarmT < 16.0f, "disarmed after the failsafe landing (%.2f s)", r.disarmT);
+}
+
+static void testLinkLoss(void)
+{
+    simCfg_t s = baseCfg();
+    s.duration = 20.0f;
+    s.cmdLossAt = 12.0f;
+    s.holdFrom = 8.0f;
+    s.holdTo = 12.0f;
+    const simResult_t r = runSim(&s);
+    printf("host link loss at 12 s: touchdown %.2f s, disarmed %d at %.2f s\n", r.touchdownT, r.disarmed, r.disarmT);
+    CHECK(r.touchdowns == 1 && r.disarmed && r.disarmT < 16.0f, "link loss lands and disarms");
+}
+
+int main(int argc, char **argv)
+{
+    verbose = argc > 1 && !strcmp(argv[1], "-v");
+    testDelayedFix();
+    testBias();
+    testHover();
+    testHold(1.0f);
+    testHold(2.0f);
+    testLand();
+    testVisionLoss();
+    testLinkLoss();
+    printf("%d/%d checks passed\n", checks - failures, checks);
+    return failures ? 1 : 0;
+}

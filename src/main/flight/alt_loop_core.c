@@ -1,0 +1,598 @@
+/*
+ * This file is part of Betaflight.
+ *
+ * Betaflight is free software. You can redistribute this software
+ * and/or modify this software under the terms of the GNU General
+ * Public License as published by the Free Software Foundation,
+ * either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * Betaflight is distributed in the hope that they will be
+ * useful, but WITHOUT ANY WARRANTY; without even the implied
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ * See the GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public
+ * License along with this software.
+ *
+ * If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/*
+ * The hover thrust filter (altLoopHoverFuse) follows PX4's ZeroOrderHoverThrustEkf
+ * (src/modules/mc_hover_thrust_estimator), Copyright (c) 2020 PX4 Development Team, BSD-3-Clause:
+ * redistribution and use permitted provided the copyright notice, the conditions and the disclaimer are retained.
+ * Changes: up-positive frame, thrust exponent, float-only, no status struct.
+ */
+
+#include <math.h>
+#include <string.h>
+
+#include "alt_loop_core.h"
+
+#define HIST_MASK               (ALT_LOOP_HIST_LEN - 1)
+#define G                       ALT_LOOP_GRAVITY
+#define HOVER_DECIMATION        10          // hover filter at 1/10 of the task rate
+#define HOVER_GATE              3.0f
+#define HOVER_NOISE_TAU         2.0f        // s: measurement noise learning
+#define HOVER_LPF_TAU           1.0f        // s: residual and test ratio low-pass
+#define REJECT_RUN_RESET        8           // consecutive gated fixes that reset the height to the fix
+#define IMPACT_WINDOW_S         0.25f
+#define IMPACT_STILL_S          0.08f
+
+static float sq(float x) { return x * x; }
+static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
+static float maxf(float a, float b) { return a > b ? a : b; }
+
+void altLoopParamsDefaults(altLoopParams_t *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->accNoise = 0.35f;
+    p->biasNoise = 0.05f;
+    p->biasTakeoffSigma = 0.3f;
+    p->fixSigma = 0.015f;
+    p->fixGate = 5.0f;
+    p->zuptSigma = 0.02f;
+    p->accThrK = 7.2f;
+    p->accThrKnee = 0.31f;
+    p->biasMax = 3.0f;
+    p->hoverInit = 0.40f;
+    p->hoverMin = 0.15f;
+    p->hoverMax = 0.75f;
+    p->hoverNoise = 0.0036f;
+    p->thrExpo = 1.0f;
+    p->motorTau = 0.03f;
+    p->kpZ = 2.0f;
+    p->kpVz = 5.0f;
+    p->kiVz = 3.0f;
+    p->vzMaxUp = 0.6f;
+    p->vzMaxDown = 0.4f;
+    p->accMaxUp = 4.0f;
+    p->accMaxDown = 4.0f;
+    p->thrMin = 0.05f;
+    p->thrMax = 0.85f;
+    p->takeoffDz = 0.08f;
+    p->takeoffRamp = 0.6f;
+    p->takeoffStart = 0.6f;
+    p->takeoffZuptFrac = 0.8f;
+    p->liftoffThrFrac = 0.7f;
+    p->liftoffDz = 0.03f;
+    p->liftoffVz = 0.10f;
+    p->liftoffTime = 0.03f;
+    p->landVz = 0.25f;
+    p->landThrFrac = 0.8f;
+    p->landVzTol = 0.08f;
+    p->landTime = 0.3f;
+    p->impactAcc = 4.0f;
+    p->rpmLiftFrac = 0.8f;
+    p->cmdTimeout = 0.5f;
+    p->fixTimeout = 0.5f;
+}
+
+/* ---------------------------------------------------------------- estimator */
+
+float altLoopAccOffset(const altLoopParams_t *p, float throttle)
+{
+    // the accelerometer reads below 1 g with the motors on: add back what it misses
+    return p->accThrK * maxf(0.0f, throttle - p->accThrKnee);
+}
+
+static void estReset(altLoopEst_t *e, float z, const altLoopParams_t *p)
+{
+    e->x[0] = z;
+    e->x[1] = 0.0f;
+    memset(e->P, 0, sizeof(e->P));
+    e->P[0][0] = sq(p->fixSigma);
+    e->P[1][1] = sq(0.2f);
+    e->P[2][2] = sq(0.5f);
+    for (int i = 0; i < ALT_LOOP_HIST_LEN; i++) {
+        e->histZ[i] = z;
+    }
+}
+
+void altLoopEstPredict(altLoopEst_t *e, const altLoopParams_t *p, float accUp, float throttle, float dt, uint32_t nowUs)
+{
+    const float a = accUp + altLoopAccOffset(p, throttle) - e->x[2];
+    e->x[0] += e->x[1] * dt + 0.5f * a * dt * dt;
+    e->x[1] += a * dt;
+
+    // P = F P F' + Q, F = [1 dt -dt^2/2; 0 1 -dt; 0 0 1]
+    const float h = -0.5f * dt * dt;
+    float FP[3][3];
+    for (int j = 0; j < 3; j++) {
+        FP[0][j] = e->P[0][j] + dt * e->P[1][j] + h * e->P[2][j];
+        FP[1][j] = e->P[1][j] - dt * e->P[2][j];
+        FP[2][j] = e->P[2][j];
+    }
+    for (int i = 0; i < 3; i++) {
+        e->P[i][0] = FP[i][0] + dt * FP[i][1] + h * FP[i][2];
+        e->P[i][1] = FP[i][1] - dt * FP[i][2];
+        e->P[i][2] = FP[i][2];
+    }
+    const float qa = sq(p->accNoise);
+    e->P[0][0] += qa * dt * dt * dt / 3.0f;
+    e->P[0][1] += qa * dt * dt * 0.5f;
+    e->P[1][0] += qa * dt * dt * 0.5f;
+    e->P[1][1] += qa * dt;
+    e->P[2][2] += sq(p->biasNoise) * dt;
+
+    e->head = (e->head + 1) & HIST_MASK;
+    e->histZ[e->head] = e->x[0];
+    e->histUs[e->head] = nowUs;
+    if (e->count < ALT_LOOP_HIST_LEN) {
+        e->count++;
+    }
+}
+
+// newest history entry at or before t; -1 when t is older than the history
+static int estFind(const altLoopEst_t *e, uint32_t t)
+{
+    for (int i = 0; i < e->count; i++) {
+        const int k = (e->head - i) & HIST_MASK;
+        if ((int32_t)(e->histUs[k] - t) <= 0) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+// apply a correction dx made at history entry j: carried through the model to every later entry and the present
+static void estCorrect(altLoopEst_t *e, const float dx[3], int j)
+{
+    const uint32_t tj = e->histUs[j];
+    for (int k = j;; k = (k + 1) & HIST_MASK) {
+        const float T = (int32_t)(e->histUs[k] - tj) * 1e-6f;
+        e->histZ[k] += dx[0] + T * dx[1] - 0.5f * T * T * dx[2];
+        if (k == e->head) {
+            break;
+        }
+    }
+    const float T = (int32_t)(e->histUs[e->head] - tj) * 1e-6f;
+    e->x[0] += dx[0] + T * dx[1] - 0.5f * T * T * dx[2];
+    e->x[1] += dx[1] - T * dx[2];
+    e->x[2] += dx[2];
+}
+
+// scalar update of component m; returns false when gated out (gate <= 0: no gate)
+static bool estUpdate(altLoopEst_t *e, int m, float innov, float R, float gate, float dx[3])
+{
+    const float S = e->P[m][m] + R;
+    if (gate > 0.0f && sq(innov) > sq(gate) * S) {
+        return false;
+    }
+    float K[3], Pm[3];
+    for (int i = 0; i < 3; i++) {
+        K[i] = e->P[i][m] / S;
+        Pm[i] = e->P[m][i];
+        dx[i] = K[i] * innov;
+    }
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            e->P[i][j] -= K[i] * Pm[j];
+        }
+    }
+    return true;
+}
+
+static void estClampBias(altLoopEst_t *e, const altLoopParams_t *p)
+{
+    e->x[2] = clampf(e->x[2], -p->biasMax, p->biasMax);
+}
+
+static void estZupt(altLoopEst_t *e, const altLoopParams_t *p)
+{
+    float dx[3];
+    if (e->count && estUpdate(e, 1, -e->x[1], sq(p->zuptSigma), 0.0f, dx)) {
+        estCorrect(e, dx, e->head);
+        estClampBias(e, p);
+    }
+}
+
+/* ------------------------------------------------------------ hover thrust */
+
+float altLoopHoverPredictAcc(const altLoopParams_t *p, float hover, float thrust)
+{
+    return G * (powf(maxf(thrust, 0.0f) / hover, p->thrExpo) - 1.0f);
+}
+
+void altLoopHoverFuse(altLoopHover_t *h, const altLoopParams_t *p, float acc, float thrust, float dt)
+{
+    h->var += sq(p->hoverNoise) * dt * dt;
+
+    const float rp = powf(maxf(thrust, 0.0f) / h->thr, p->thrExpo);
+    const float H = -G * p->thrExpo * rp / h->thr;
+    const float innovVar = H * H * h->var + h->accVar;
+    const float innov = acc - G * (rp - 1.0f);
+    const float K = h->var * H / innovVar;
+    const float ratio = sq(innov) / (sq(HOVER_GATE) * innovVar);
+
+    float residual = innov;
+    if (ratio < 1.0f) {
+        h->thr = clampf(h->thr + K * innov, p->hoverMin, p->hoverMax);
+        h->var = clampf((1.0f - K * H) * h->var, 1e-10f, 1.0f);
+        residual = acc - altLoopHoverPredictAcc(p, h->thr, thrust);
+    } else if (fabsf(h->ratioLpf) > 0.2f) {
+        // a large offset (hover far from the guess): let it converge instead of rejecting everything
+        h->var += 1e3f * sq(p->hoverNoise) * dt * dt;
+    }
+
+    const float aLpf = dt / (HOVER_LPF_TAU + dt);
+    const float signedRatio = clampf(innov >= 0.0f ? ratio : -ratio, -10.0f, 10.0f);
+    h->ratioLpf += aLpf * (signedRatio - h->ratioLpf);
+    h->residualLpf += aLpf * (residual - h->residualLpf);
+
+    const float aNoise = dt / (HOVER_NOISE_TAU + dt);
+    const float resNoBias = residual - h->residualLpf;
+    h->accVar = clampf((1.0f - aNoise) * h->accVar + aNoise * (sq(resNoBias) + H * H * h->var), 1.0f, 400.0f);
+}
+
+/* -------------------------------------------------------------- controller */
+
+static float thrustForAcc(const altLoopCore_t *c, float accSp, float cosTilt)
+{
+    const float base = maxf(1.0f + accSp / G, 0.05f);
+    const float vertical = c->hover.thr * powf(base, 1.0f / c->p.thrExpo);
+    return vertical / maxf(cosTilt, 0.7f);
+}
+
+static float accForThrust(const altLoopCore_t *c, float thrust, float cosTilt)
+{
+    return altLoopHoverPredictAcc(&c->p, c->hover.thr, thrust * maxf(cosTilt, 0.7f));
+}
+
+// climb-rate loop: vzSp in, throttle out
+static float controlVz(altLoopCore_t *c, float vzSp, float cosTilt, float dt)
+{
+    const altLoopParams_t *p = &c->p;
+    c->vzSp = vzSp;
+    const float err = vzSp - c->est.x[1];
+    const float accSp = p->kpVz * err + c->integ;
+    const float accSpC = clampf(accSp, -p->accMaxDown, p->accMaxUp);
+    const float thr = thrustForAcc(c, accSpC, cosTilt);
+    const float thrC = clampf(thr, p->thrMin, p->thrMax);
+    const bool saturated = thrC != thr || accSpC != accSp;
+    if (saturated) {
+        c->flags |= ALT_FLAG_SATURATED;
+    }
+    // anti-windup: no integration further into a limit
+    if (!(saturated && ((err > 0.0f) == (accSp > 0.0f)))) {
+        c->integ = clampf(c->integ + p->kiVz * err * dt, -p->accMaxDown, p->accMaxUp);
+    }
+    return thrC;
+}
+
+static float vzForZ(const altLoopCore_t *c, float zRef, float vzFf)
+{
+    return clampf(c->p.kpZ * (zRef - c->est.x[0]) + vzFf, -c->p.vzMaxDown, c->p.vzMaxUp);
+}
+
+// start flying at the present thrust: the integrator takes whatever the hover estimate misses
+static void bumpless(altLoopCore_t *c, float thrust, float cosTilt, float vzSp)
+{
+    c->integ = clampf(accForThrust(c, thrust, cosTilt) - c->p.kpVz * (vzSp - c->est.x[1]),
+                      -c->p.accMaxDown, c->p.accMaxUp);
+}
+
+/* -------------------------------------------------------------------- core */
+
+void altLoopCoreInit(altLoopCore_t *c, const altLoopParams_t *p)
+{
+    memset(c, 0, sizeof(*c));
+    c->p = *p;
+    estReset(&c->est, 0.0f, p);
+    c->hover.thr = p->hoverInit;
+    c->hover.var = sq(0.1f);
+    c->hover.accVar = 5.0f;
+    c->state = ALT_STATE_OFF;
+}
+
+void altLoopCoreCommand(altLoopCore_t *c, bool engage, bool land, float zRef, float vzFf, uint32_t nowUs)
+{
+    c->cmdEngage = engage;
+    c->cmdLand = land;
+    c->cmdZRef = zRef;
+    c->cmdVzFf = vzFf;
+    c->cmdRxUs = nowUs;
+    c->cmdSeen = true;
+    if (!engage) {
+        c->engageLatch = false;     // the host let go: a new engage may start again
+    }
+}
+
+bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, uint32_t nowUs)
+{
+    altLoopEst_t *e = &c->est;
+    const altLoopParams_t *p = &c->p;
+    const float R = sq(sigma > 0.0f ? sigma : p->fixSigma);
+    if (!e->count) {
+        return false;
+    }
+    const int j = estFind(e, captureUs);
+    if (j < 0) {
+        e->rejected++;
+        return false;
+    }
+    e->lastFixDelay = (int32_t)(nowUs - captureUs) * 1e-6f;
+    const float innov = z - e->histZ[j];
+    e->lastInnov = innov;
+    float dx[3] = { innov, 0.0f, 0.0f };
+    if (!e->initialised || e->rejectRun >= REJECT_RUN_RESET) {
+        // first fix, or the fixes disagree with the filter for long: take the fix's height
+        estCorrect(e, dx, j);
+        e->P[0][0] = R;
+        e->P[0][1] = e->P[1][0] = 0.0f;
+        e->P[0][2] = e->P[2][0] = 0.0f;
+        e->initialised = true;
+        e->rejectRun = 0;
+        e->lastFixUs = nowUs;
+        e->fused++;
+        return true;
+    }
+    if (!estUpdate(e, 0, innov, R, p->fixGate, dx)) {
+        e->rejected++;
+        e->rejectRun++;
+        return false;
+    }
+    estCorrect(e, dx, j);
+    estClampBias(e, p);
+    e->rejectRun = 0;
+    e->lastFixUs = nowUs;
+    e->fused++;
+    return true;
+}
+
+bool altLoopCoreActive(const altLoopCore_t *c)
+{
+    return c->state != ALT_STATE_OFF;
+}
+
+static void setState(altLoopCore_t *c, altLoopState_e s)
+{
+    c->state = s;
+    c->stateTime = 0.0f;
+    c->contactTime = 0.0f;
+    c->liftTime = 0.0f;
+    c->impactTime = 0.0f;
+}
+
+static void disengage(altLoopCore_t *c)
+{
+    setState(c, ALT_STATE_OFF);
+    c->failsafe = 0;
+    c->engageLatch = true;
+    c->integ = 0.0f;
+}
+
+// touchdown while descending: thrust below hover without descent for landTime, or an impact near the floor followed
+// by stillness
+static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, float dt)
+{
+    const altLoopParams_t *p = &c->p;
+    const float vz = c->est.x[1];
+    // commanded down with thrust well below hover, yet not descending: the floor holds it
+    const bool lowThrust = c->thrOut * maxf(cosTilt, 0.7f) <= p->landThrFrac * c->hover.thr;
+    const bool notDescending = vz > -p->landVzTol;
+    if (c->accImpactLpf > p->impactAcc && c->vzSlow < -0.1f && nearFloor) {
+        c->impactTime = IMPACT_WINDOW_S;
+    }
+    if (c->impactTime > 0.0f) {
+        c->impactTime -= dt;
+        if (fabsf(vz) < 2.0f * p->landVzTol) {
+            c->contactTime += dt * (p->landTime / IMPACT_STILL_S);
+        }
+    } else if (lowThrust && notDescending) {
+        c->contactTime += dt;
+    } else {
+        c->contactTime = maxf(0.0f, c->contactTime - 2.0f * dt);
+    }
+    if (c->contactTime > 0.0f) {
+        c->flags |= ALT_FLAG_CONTACT;
+    }
+    return c->contactTime >= p->landTime;
+}
+
+float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
+{
+    const altLoopParams_t *p = &c->p;
+    altLoopEst_t *e = &c->est;
+    const float dt = in->dt;
+    const bool active = c->state != ALT_STATE_OFF;
+
+    // the thrust the motors produced (lagged command): drives the accelerometer offset and the hover filter
+    const float thrApplied = active ? c->thrOut : in->throttleRx;
+    c->thrLag += (thrApplied - c->thrLag) * dt / (p->motorTau + dt);
+
+    altLoopEstPredict(e, p, in->accUp, c->thrLag, dt, in->nowUs);
+    const float comp = altLoopAccOffset(p, c->thrLag) - e->x[2];
+    c->accCorr = in->accUp + comp;
+    c->accImpactLpf += (c->accCorr - c->accImpactLpf) * dt / (0.005f + dt);
+    c->vzSlow += (e->x[1] - c->vzSlow) * dt / (0.05f + dt);
+
+    const bool cmdOk = c->cmdSeen && (int32_t)(in->nowUs - c->cmdRxUs) < (int32_t)(p->cmdTimeout * 1e6f);
+    const bool fixOk = e->initialised && (int32_t)(in->nowUs - e->lastFixUs) < (int32_t)(p->fixTimeout * 1e6f);
+
+    c->flags = 0;
+    c->stateTime += dt;
+    const bool nearFloor = !fixOk || e->x[0] - c->zGround < 0.15f;
+
+    // engage / disengage
+    if (c->state == ALT_STATE_OFF) {
+        if (in->armed && in->modeOk && cmdOk && c->cmdEngage && !c->engageLatch && e->initialised) {
+            if (in->throttleRx > p->takeoffStart * c->hover.thr && !in->rxFailsafe) {
+                // engaged in the air: carry on from the pilot's thrust
+                c->zRef = e->x[0];
+                const float vzSp = vzForZ(c, c->cmdZRef, c->cmdVzFf);
+                bumpless(c, in->throttleRx, in->cosTilt, vzSp);
+                c->thrOut = in->throttleRx;
+                setState(c, ALT_STATE_FLY);
+            } else {
+                c->zGround = e->x[0];
+                c->thrOut = 0.0f;
+                setState(c, ALT_STATE_GROUND);
+            }
+        }
+    } else if (!in->armed || !in->modeOk || (cmdOk && !c->cmdEngage)) {
+        disengage(c);       // disarmed, the pilot left ANGLE, or the host let go
+    }
+
+    // failsafe causes, latched until disengaged
+    if (c->state != ALT_STATE_OFF) {
+        const bool airborne = c->state == ALT_STATE_FLY || c->state == ALT_STATE_LAND ||
+                              (c->state == ALT_STATE_TAKEOFF && c->liftTime > 0.0f);
+        if (!cmdOk) {
+            c->failsafe |= ALT_FS_CMD;
+        }
+        if (!fixOk && (airborne || c->state == ALT_STATE_TAKEOFF)) {
+            c->failsafe |= ALT_FS_FIX;
+        }
+        if (in->rxFailsafe) {
+            c->failsafe |= ALT_FS_RX;
+        }
+    }
+
+    // zero climb rate while on the floor
+    const bool onFloor = c->state == ALT_STATE_GROUND ||
+                         (c->state == ALT_STATE_OFF && !in->armed) ||
+                         (c->state == ALT_STATE_TAKEOFF && c->thrOut < p->takeoffZuptFrac * c->hover.thr);
+    if (onFloor) {
+        estZupt(e, p);
+    }
+
+    switch (c->state) {
+    case ALT_STATE_OFF:
+        c->thrOut = in->throttleRx;
+        if (!in->armed) {
+            c->zGround = e->x[0];
+        }
+        break;
+
+    case ALT_STATE_GROUND:
+        c->thrOut = 0.0f;
+        c->integ = 0.0f;
+        c->zGround += (e->x[0] - c->zGround) * dt / (0.5f + dt);
+        if (c->failsafe) {
+            c->disarmRequest = true;    // a dead link on the floor: nothing to land, stop the motors
+        } else if (cmdOk && fixOk && !c->cmdLand && c->cmdZRef > c->zGround + p->takeoffDz) {
+            c->thrOut = p->takeoffStart * c->hover.thr;
+            setState(c, ALT_STATE_TAKEOFF);
+        }
+        break;
+
+    case ALT_STATE_TAKEOFF: {
+        if (c->failsafe || c->cmdLand) {
+            c->thrOut = 0.0f;
+            setState(c, ALT_STATE_GROUND);
+            break;
+        }
+        const float cap = p->thrMax < 1.5f * c->hover.thr ? p->thrMax : 1.5f * c->hover.thr;
+        c->thrOut = clampf(c->thrOut + p->takeoffRamp * c->hover.thr * dt, 0.0f, cap);
+        const bool rpmOk = c->rpmHover <= 0.0f || p->rpmLiftFrac <= 0.0f || in->rpm <= 0.0f ||
+                           in->rpm >= p->rpmLiftFrac * c->rpmHover;
+        // no lift-off is possible far below hover thrust: that keeps a drifting estimate from faking one
+        const bool thrustOk = c->thrOut >= p->liftoffThrFrac * c->hover.thr;
+        if (e->x[0] - c->zGround > p->liftoffDz && e->x[1] > p->liftoffVz && rpmOk && thrustOk) {
+            c->liftTime += dt;
+        } else {
+            c->liftTime = 0.0f;
+        }
+        if (c->liftTime >= p->liftoffTime) {
+            const float vzSp = vzForZ(c, c->cmdZRef, c->cmdVzFf);
+            bumpless(c, c->thrOut, in->cosTilt, vzSp);
+            // the bias learnt on the floor was at idle and the accelerometer offset model is only so good at
+            // flight throttle: let the bias move again
+            e->P[2][2] = maxf(e->P[2][2], sq(p->biasTakeoffSigma));
+            c->liftoffs++;
+            setState(c, ALT_STATE_FLY);
+        } else {
+            c->flags |= ALT_FLAG_LANDED;
+        }
+        break;
+    }
+
+    case ALT_STATE_FLY: {
+        if (c->failsafe || c->cmdLand) {
+            setState(c, ALT_STATE_LAND);
+            c->thrOut = controlVz(c, -p->landVz, in->cosTilt, dt);
+            break;
+        }
+        c->zRef = c->cmdZRef;
+        const float vzSp = vzForZ(c, c->zRef, c->cmdVzFf);
+        c->thrOut = controlVz(c, vzSp, in->cosTilt, dt);
+        if (vzSp >= -0.05f) {
+            c->contactTime = c->impactTime = 0.0f;
+        } else if (touchdown(c, in->cosTilt, nearFloor, dt)) {
+            c->touchdowns++;
+            c->thrOut = 0.0f;
+            setState(c, ALT_STATE_GROUND);
+            break;
+        }
+        // learn hover thrust and rpm in steady flight
+        if (c->stateTime > 0.5f) {
+            c->hover.sumAcc += c->accCorr;
+            c->hover.sumThr += c->thrLag * maxf(in->cosTilt, 0.7f);
+            if (++c->hover.n >= HOVER_DECIMATION) {
+                altLoopHoverFuse(&c->hover, p, c->hover.sumAcc / c->hover.n, c->hover.sumThr / c->hover.n,
+                                 dt * c->hover.n);
+                c->hover.sumAcc = c->hover.sumThr = 0.0f;
+                c->hover.n = 0;
+            }
+            if (in->rpm > 0.0f && fabsf(c->accCorr) < 1.0f && fabsf(e->x[1]) < 0.2f) {
+                c->rpmHover = c->rpmHover > 0.0f ? c->rpmHover + (in->rpm - c->rpmHover) * dt / (1.0f + dt) : in->rpm;
+            }
+        }
+        break;
+    }
+
+    case ALT_STATE_LAND:
+        c->thrOut = controlVz(c, -p->landVz, in->cosTilt, dt);
+        if (touchdown(c, in->cosTilt, nearFloor, dt)) {
+            c->touchdowns++;
+            c->thrOut = 0.0f;
+            if (c->failsafe) {
+                c->disarmRequest = true;
+            }
+            setState(c, ALT_STATE_GROUND);
+        }
+        break;
+    }
+
+    if (c->state != ALT_STATE_OFF) {
+        c->flags |= ALT_FLAG_ENGAGED;
+    }
+    if (c->state == ALT_STATE_GROUND) {
+        c->flags |= ALT_FLAG_LANDED;
+    }
+    if (fixOk) {
+        c->flags |= ALT_FLAG_FIX_OK;
+    }
+    if (cmdOk) {
+        c->flags |= ALT_FLAG_CMD_OK;
+    }
+    if (c->failsafe) {
+        c->flags |= ALT_FLAG_FAILSAFE;
+    }
+    if (e->initialised) {
+        c->flags |= ALT_FLAG_EST_INIT;
+    }
+    return c->thrOut;
+}
