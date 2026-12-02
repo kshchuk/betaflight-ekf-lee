@@ -447,6 +447,10 @@ bool loadEEPROM(void)
             // the same for the vertical channel's group
             if (pgN(reg) != PG_ALT_LOOP_CONFIG)
 #endif
+#ifdef USE_POS_LOOP
+            // and the position loop's
+            if (pgN(reg) != PG_POS_LOOP_CONFIG)
+#endif
             {
                 success = false;
             }

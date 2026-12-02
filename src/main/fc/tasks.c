@@ -66,6 +66,9 @@
 #ifdef USE_ALT_LOOP
 #include "flight/alt_loop.h"
 #endif
+#ifdef USE_POS_LOOP
+#include "flight/pos_loop.h"
+#endif
 
 #include "io/asyncfatfs/asyncfatfs.h"
 #include "io/beeper.h"
@@ -468,6 +471,9 @@ task_attribute_t task_attributes[TASK_COUNT] = {
 #ifdef USE_ALT_LOOP
     [TASK_ALT_LOOP] = DEFINE_TASK("ALT_LOOP", NULL, NULL, altLoopTask, TASK_PERIOD_HZ(500), TASK_PRIORITY_MEDIUM),
 #endif
+#ifdef USE_POS_LOOP
+    [TASK_POS_LOOP] = DEFINE_TASK("POS_LOOP", NULL, NULL, posLoopTask, TASK_PERIOD_HZ(500), TASK_PRIORITY_MEDIUM),
+#endif
 };
 
 task_t *getTask(unsigned taskId)
@@ -649,5 +655,8 @@ void tasksInit(void)
 #endif
 #ifdef USE_ALT_LOOP
     setTaskEnabled(TASK_ALT_LOOP, sensors(SENSOR_ACC));
+#endif
+#ifdef USE_POS_LOOP
+    setTaskEnabled(TASK_POS_LOOP, sensors(SENSOR_ACC));
 #endif
 }

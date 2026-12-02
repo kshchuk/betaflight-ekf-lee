@@ -120,4 +120,7 @@ const char * const debugModeNames[DEBUG_COUNT] = {
 #ifdef USE_ALT_LOOP
     "ALT_LOOP",
 #endif
+#ifdef USE_POS_LOOP
+    "POS_LOOP",
+#endif
 };

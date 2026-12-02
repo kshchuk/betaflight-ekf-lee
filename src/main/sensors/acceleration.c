@@ -44,6 +44,9 @@
 #ifdef USE_ALT_LOOP
 #include "flight/alt_loop.h"
 #endif
+#ifdef USE_POS_LOOP
+#include "flight/pos_loop.h"
+#endif
 
 #include "acceleration.h"
 
@@ -95,6 +98,9 @@ void accUpdate(timeUs_t currentTimeUs)
 
 #ifdef USE_ALT_LOOP
     altLoopAccSample(acc.accADC, acc.dev.acc_1G);  // the vertical channel takes every sample, before the low-pass
+#endif
+#ifdef USE_POS_LOOP
+    posLoopAccSample(acc.accADC, acc.dev.acc_1G);  // and the position loop, across
 #endif
 
     for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {

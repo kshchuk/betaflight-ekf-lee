@@ -136,6 +136,9 @@
 #ifdef USE_ALT_LOOP
 #include "flight/alt_loop.h"
 #endif
+#ifdef USE_POS_LOOP
+#include "flight/pos_loop.h"
+#endif
 #include "telemetry/telemetry.h"
 
 #include "settings.h"
@@ -177,6 +180,12 @@ const char * const lookupTableRangefinderHardware[] = {
 const char * const lookupTableOffOn[] = {
     "OFF", "ON"
 };
+
+#ifdef USE_POS_LOOP
+static const char * const lookupTablePosLoopAtt[] = {
+    "RATE", "ANGLE",
+};
+#endif
 
 #ifdef USE_TELEMETRY_CRSF
 static const char * const lookupTableCrsfImuAccel[] = {
@@ -670,6 +679,9 @@ const lookupTableEntry_t lookupTables[] = {
 #endif
 #ifdef USE_TELEMETRY_CRSF
     LOOKUP_TABLE_ENTRY(lookupTableCrsfImuAccel),
+#endif
+#ifdef USE_POS_LOOP
+    LOOKUP_TABLE_ENTRY(lookupTablePosLoopAtt),
 #endif
 };
 
@@ -1803,6 +1815,48 @@ const clivalue_t valueTable[] = {
     { "box_user_2_name", VAR_UINT8 | HARDWARE_VALUE | MODE_STRING, .config.string = { 1, MAX_BOX_USER_NAME_LENGTH, STRING_FLAGS_NONE }, PG_MODE_ACTIVATION_CONFIG, offsetof(modeActivationConfig_t, box_user_2_name) },
     { "box_user_3_name", VAR_UINT8 | HARDWARE_VALUE | MODE_STRING, .config.string = { 1, MAX_BOX_USER_NAME_LENGTH, STRING_FLAGS_NONE }, PG_MODE_ACTIVATION_CONFIG, offsetof(modeActivationConfig_t, box_user_3_name) },
     { "box_user_4_name", VAR_UINT8 | HARDWARE_VALUE | MODE_STRING, .config.string = { 1, MAX_BOX_USER_NAME_LENGTH, STRING_FLAGS_NONE }, PG_MODE_ACTIVATION_CONFIG, offsetof(modeActivationConfig_t, box_user_4_name) },
+#endif
+
+#ifdef USE_POS_LOOP
+// PG_POS_LOOP_CONFIG: the on-board position loop (flight/pos_loop.h has the units)
+    { "pos_loop_enable", VAR_UINT8 | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, enabled) },
+    { "pos_loop_att", VAR_UINT8 | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_POS_LOOP_ATT }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, att) },
+    { "pos_loop_kx_xy", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, kxXy) },
+    { "pos_loop_kv_xy", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, kvXy) },
+    { "pos_loop_ki_xy", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, kiXy) },
+    { "pos_loop_kx_z", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, kxZ) },
+    { "pos_loop_kv_z", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, kvZ) },
+    { "pos_loop_ki_z", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, kiZ) },
+    { "pos_loop_c1", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, c1) },
+    { "pos_loop_i_max_xy", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, iMaxXy) },
+    { "pos_loop_i_max_z", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, iMaxZ) },
+    { "pos_loop_tilt_max", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 5, 45 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, tiltMax) },
+    { "pos_loop_acc_z_max", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 5, 80 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, accZMax) },
+    { "pos_loop_kr", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 5, 200 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, kR) },
+    { "pos_loop_rate_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 30, 1000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, rateMax) },
+    { "pos_loop_ff", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, ff) },
+    { "pos_loop_rate_lpf", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 5, 250 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, rateLpfHz) },
+    { "pos_loop_kyaw", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, kYaw) },
+    { "pos_loop_yaw_rate_max", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 5, 180 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, yawRateMax) },
+    { "pos_loop_err_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 5000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, errMaxMm) },
+    { "pos_loop_v_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 3000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, vMax) },
+    { "pos_loop_fence_x_min", VAR_INT16 | MASTER_VALUE, .config.minmax = { -2000, 2000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, fenceXMin) },
+    { "pos_loop_fence_x_max", VAR_INT16 | MASTER_VALUE, .config.minmax = { -2000, 2000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, fenceXMax) },
+    { "pos_loop_fence_y_min", VAR_INT16 | MASTER_VALUE, .config.minmax = { -2000, 2000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, fenceYMin) },
+    { "pos_loop_fence_y_max", VAR_INT16 | MASTER_VALUE, .config.minmax = { -2000, 2000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, fenceYMax) },
+    { "pos_loop_fence_z_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 2000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, fenceZMax) },
+    { "pos_loop_acc_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, accNoise) },
+    { "pos_loop_bias_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, biasNoise) },
+    { "pos_loop_bias_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, biasMax) },
+    { "pos_loop_fix_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 500 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, fixSigmaMm) },
+    { "pos_loop_fix_gate", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 20 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, fixGate) },
+    { "pos_loop_yaw_gain", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, yawGain) },
+    { "pos_loop_yaw_gate", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 180 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, yawGate) },
+    { "pos_loop_fix_timeout", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 5000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, fixTimeoutMs) },
+    { "pos_loop_cmd_timeout", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 5000 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, cmdTimeoutMs) },
+    { "pos_loop_link_delay", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, linkDelayMs) },
+    { "pos_loop_stick_release", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 2, 100 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, stickRelease) },
+    { "pos_loop_reply_div", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, replyDiv) },
 #endif
 
 #ifdef USE_ALT_LOOP

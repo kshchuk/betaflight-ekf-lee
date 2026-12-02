@@ -99,6 +99,9 @@
 #ifdef USE_ALT_LOOP
 #include "flight/alt_loop.h"
 #endif
+#ifdef USE_POS_LOOP
+#include "flight/pos_loop.h"
+#endif
 
 #include "io/asyncfatfs/asyncfatfs.h"
 #include "io/beeper.h"
@@ -4392,6 +4395,10 @@ mspResult_e mspFcProcessCommand(mspDescriptor_t srcDesc, mspPacket_t *cmd, mspPa
 #ifdef USE_ALT_LOOP
     } else if ((ret = altLoopMspCommand(cmdMSP, src, dst)) != MSP_RESULT_CMD_UNKNOWN) {
         /* ret: MSP2_ALT_LOOP */;
+#endif
+#ifdef USE_POS_LOOP
+    } else if ((ret = posLoopMspCommand(cmdMSP, src, dst)) != MSP_RESULT_CMD_UNKNOWN) {
+        /* ret: MSP2_POS_LOOP */;
 #endif
     } else if (cmdMSP == MSP_SET_PASSTHROUGH) {
         mspFcSetPassthroughCommand(dst, src, mspPostProcessFn);

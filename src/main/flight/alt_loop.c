@@ -118,6 +118,11 @@ void altLoopAccSample(const float accADC[3], uint16_t acc1G)
     accCount++;
 }
 
+struct altLoopCore_s *altLoopGetCore(void)
+{
+    return &core;
+}
+
 bool altLoopIsActive(void)
 {
     return active;

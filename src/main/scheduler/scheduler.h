@@ -185,6 +185,9 @@ typedef enum {
 #ifdef USE_ALT_LOOP
     TASK_ALT_LOOP,
 #endif
+#ifdef USE_POS_LOOP
+    TASK_POS_LOOP,
+#endif
 
     /* Count of real tasks */
     TASK_COUNT,

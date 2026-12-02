@@ -148,6 +148,9 @@ typedef enum {
 #ifdef USE_TELEMETRY_CRSF
     TABLE_CRSF_IMU_ACCEL,
 #endif
+#ifdef USE_POS_LOOP
+    TABLE_POS_LOOP_ATT,
+#endif
     LOOKUP_TABLE_COUNT
 } lookupTableIndex_e;
 

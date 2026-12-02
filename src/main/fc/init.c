@@ -101,6 +101,9 @@
 #ifdef USE_ALT_LOOP
 #include "flight/alt_loop.h"
 #endif
+#ifdef USE_POS_LOOP
+#include "flight/pos_loop.h"
+#endif
 
 #include "flight/failsafe.h"
 #include "flight/imu.h"
@@ -879,6 +882,9 @@ void init(void)
 
 #ifdef USE_ALT_LOOP
     altLoopInit();
+#endif
+#ifdef USE_POS_LOOP
+    posLoopInit();
 #endif
 
 #ifdef USE_RCDEVICE

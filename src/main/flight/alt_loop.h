@@ -93,3 +93,4 @@ bool altLoopIsActive(void);
 float altLoopGetThrottle(void);
 int altLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst);
 bool altLoopTakeQuietReply(void);   // the last MSP2_ALT_LOOP asked for no reply (MSP over CRSF)
+struct altLoopCore_s *altLoopGetCore(void);    // the core, for the position loop (USE_POS_LOOP)

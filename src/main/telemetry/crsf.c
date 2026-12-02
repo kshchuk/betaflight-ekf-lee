@@ -75,6 +75,9 @@
 #ifdef USE_ALT_LOOP
 #include "flight/alt_loop.h"
 #endif
+#ifdef USE_POS_LOOP
+#include "flight/pos_loop.h"
+#endif
 
 
 #define CRSF_CYCLETIME_US                   100000 // 100ms, 10 Hz
@@ -197,6 +200,11 @@ bool handleCrsfMspFrameBuffer(mspResponseFnPtr responseFn)
     while (true) {
         const uint8_t mspFrameLength = mspRxBuffer.bytes[pos];
         if (handleMspFrame(&mspRxBuffer.bytes[CRSF_MSP_LENGTH_OFFSET + pos], mspFrameLength, NULL)) {
+#ifdef USE_POS_LOOP
+            if (posLoopTakeQuietReply()) {
+                // a quiet MSP2_POS_LOOP, or off its reply cadence: processed, no reply
+            } else
+#endif
 #ifdef USE_ALT_LOOP
             if (altLoopTakeQuietReply()) {
                 // a quiet MSP2_ALT_LOOP: processed, no reply

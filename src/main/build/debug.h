@@ -122,6 +122,9 @@ typedef enum {
 #ifdef USE_ALT_LOOP
     DEBUG_ALT_LOOP,
 #endif
+#ifdef USE_POS_LOOP
+    DEBUG_POS_LOOP,
+#endif
     DEBUG_COUNT
 } debugType_e;
 

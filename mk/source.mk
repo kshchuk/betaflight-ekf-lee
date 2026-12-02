@@ -224,6 +224,14 @@ COMMON_SRC += \
             flight/alt_loop_core.c
 endif
 
+# On-board geometric position loop (OPTIONS=USE_POS_LOOP or EXTRA_FLAGS=-DUSE_POS_LOOP, needs USE_ALT_LOOP): horizontal
+# estimator, Lee's SE(3) position controller (FDCL port, MIT) over Betaflight's rate or angle loop, MSP2_POS_LOOP.
+ifneq ($(filter USE_POS_LOOP,$(OPTIONS))$(findstring -DUSE_POS_LOOP,$(EXTRA_FLAGS)),)
+COMMON_SRC += \
+            flight/pos_loop.c \
+            flight/pos_loop_core.c
+endif
+
 ifneq ($(SIMULATOR_BUILD),yes)
 
 COMMON_SRC += \

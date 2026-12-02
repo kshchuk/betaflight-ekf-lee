@@ -47,6 +47,9 @@
 #include "fc/runtime_config.h"
 
 #include "flight/gps_rescue.h"
+#ifdef USE_POS_LOOP
+#include "flight/pos_loop.h"
+#endif
 #include "flight/imu.h"
 #include "flight/mixer.h"
 #include "flight/rpm_filter.h"
@@ -389,6 +392,9 @@ STATIC_UNIT_TESTED FAST_CODE_NOINLINE float pidLevel(int axis, const pidProfile_
 
 #ifdef USE_GPS_RESCUE
     angleTarget += gpsRescueAngle[axis] / 100.0f; // Angle is in centidegrees, stepped on roll at 10Hz but not on pitch
+#endif
+#ifdef USE_POS_LOOP
+    angleTarget += posLoopAngleTarget(axis);    // the position loop's ANGLE path (0 unless it flies this way)
 #endif
     const float currentAngle = (attitude.raw[axis] - angleTrim->raw[axis]) / 10.0f; // stepped at 500hz with some 4ms flat spots
     const float errorAngle = angleTarget - currentAngle;
@@ -912,6 +918,17 @@ void FAST_CODE pidController(const pidProfile_t *pidProfile, timeUs_t currentTim
                     currentPidSetpoint *= cos_approx(DEGREES_TO_RADIANS(maxAngleTargetAbs));
                     DEBUG_SET(DEBUG_ANGLE_TARGET, 2, currentPidSetpoint); // yaw setpoint after attenuation
                 }
+            }
+        }
+#endif
+
+#ifdef USE_POS_LOOP
+        // the position loop's rate setpoints (RATE: all axes, ANGLE: yaw), after the level and earth-ref code so that
+        // keeps running for a bumpless hand-back; roll and pitch get no RC feedforward in ANGLE anyway
+        if (posLoopOverridesAxis(axis)) {
+            currentPidSetpoint = posLoopSetpointRate(axis, currentPidSetpoint, pidRuntime.dT);
+            if (axis == FD_YAW) {
+                pidRuntime.angleYawSetpoint = currentPidSetpoint;
             }
         }
 #endif
