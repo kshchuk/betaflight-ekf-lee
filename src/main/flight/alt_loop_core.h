@@ -103,7 +103,8 @@ typedef struct altLoopParams_s {
     float takeoffSlowFrac;
     float zuptBiasFrac;     // above this fraction of hover the floor's zero climb rate no longer moves the bias
     float liftoffThrFrac;   // lift-off needs at least this fraction of hover thrust
-    float liftoffDz;        // m: two fixes this far above the floor are a lift-off
+    float liftoffDz;        // m: two fixes this far above the floor, or the accelerometer alone, are a lift-off
+    float liftoffVz;        // m/s: ...the accelerometer's climb rate too
     float landVz;           // m/s: landing descent rate
     float landThrFrac;      // touchdown: thrust below this fraction of hover...
     float landVzTol;        // ...while |vz| below this...
@@ -174,9 +175,11 @@ typedef struct altLoopCore_s {
     float vzSp;
     float zRef;
     float zGround;
+    float zFloorFix;        // m: the floor from the fixes while on the ground
     float stateTime;        // s in the current state
     float contactTime;      // s of ground contact
     uint8_t fixAbove;       // consecutive fixes above the floor during the take-off
+    float vzFree, zFree;    // take-off: accelerometer-only climb rate and height since near-hover thrust
     float impactTime;       // s left in the window after an impact
     float accImpactLpf;     // m/s^2: 10 ms mean of the corrected vertical acceleration
     float vzSlow;           // m/s: 50 ms mean climb rate (before an impact)

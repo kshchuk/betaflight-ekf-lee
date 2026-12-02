@@ -69,7 +69,7 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->vzMaxDown = 0.4f;
     p->accMaxUp = 4.0f;
     p->accMaxDown = 4.0f;
-    p->thrMin = 0.05f;
+    p->thrMin = 0.15f;
     p->thrMax = 0.85f;
     p->takeoffDz = 0.08f;
     p->takeoffRamp = 0.6f;
@@ -80,6 +80,7 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->zuptBiasFrac = 0.9f;
     p->accThrKSigma = 1.5f;
     p->liftoffDz = 0.02f;
+    p->liftoffVz = 0.15f;
     p->landVz = 0.25f;
     p->landThrFrac = 0.8f;
     p->landVzTol = 0.08f;
@@ -347,8 +348,12 @@ bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, 
         return false;
     }
     e->lastFixDelay = (int32_t)(nowUs - captureUs) * 1e-6f;
-    // lift-off evidence from the camera itself (the estimate is held on the floor until lift-off)
-    if (c->state == ALT_STATE_TAKEOFF && z - c->zGround > p->liftoffDz) {
+    // the floor as the camera sees it, and lift-off evidence from the camera itself (the estimate is held on the floor
+    // until lift-off)
+    if (c->state == ALT_STATE_GROUND) {
+        c->zFloorFix += (z - c->zFloorFix) * 0.2f;
+    }
+    if (c->state == ALT_STATE_TAKEOFF && z - c->zFloorFix > p->liftoffDz) {
         c->fixAbove++;
     } else {
         c->fixAbove = 0;
@@ -393,6 +398,7 @@ static void setState(altLoopCore_t *c, altLoopState_e s)
     c->contactTime = 0.0f;
     c->fixAbove = 0;
     c->impactTime = 0.0f;
+    c->vzFree = c->zFree = 0.0f;
 }
 
 static void disengage(altLoopCore_t *c)
@@ -466,7 +472,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
                 c->thrOut = in->throttleRx;
                 setState(c, ALT_STATE_FLY);
             } else {
-                c->zGround = e->x[0];
+                c->zGround = c->zFloorFix = e->x[0];
                 c->thrOut = 0.0f;
                 setState(c, ALT_STATE_GROUND);
             }
@@ -492,8 +498,9 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
     // zero climb rate while on the floor
     // zero climb rate while on the floor, through the take-off until the camera sees the lift-off; near hover
     // thrust the bias is left alone (a lift-off the camera has not seen yet must not become bias)
-    const bool onFloor = c->state == ALT_STATE_GROUND || c->state == ALT_STATE_TAKEOFF ||
-                         (c->state == ALT_STATE_OFF && !in->armed);
+    const bool idleOnFloor = c->state == ALT_STATE_OFF &&
+                             (!in->armed || (in->throttleRx < 0.3f * c->hover.thr && fabsf(c->accCorr) < 2.0f));
+    const bool onFloor = c->state == ALT_STATE_GROUND || c->state == ALT_STATE_TAKEOFF || idleOnFloor;
     if (onFloor) {
         estZupt(e, p, c->state == ALT_STATE_TAKEOFF && c->thrOut > p->zuptBiasFrac * c->hover.thr);
     }
@@ -501,7 +508,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
     switch (c->state) {
     case ALT_STATE_OFF:
         c->thrOut = in->throttleRx;
-        if (!in->armed) {
+        if (idleOnFloor) {
             c->zGround = e->x[0];
         }
         break;
@@ -524,6 +531,14 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             setState(c, ALT_STATE_GROUND);
             break;
         }
+        // the accelerometer alone, from where the floor stops moving the bias: a lift-off shows here before the
+        // camera (which is 100-200 ms late) sees it
+        if (c->thrOut > p->zuptBiasFrac * c->hover.thr) {
+            c->vzFree += c->accCorr * dt;
+            c->zFree += c->vzFree * dt;
+        } else {
+            c->vzFree = c->zFree = 0.0f;
+        }
         const float cap = p->thrMax < 1.5f * c->hover.thr ? p->thrMax : 1.5f * c->hover.thr;
         const float ramp = c->thrOut < p->takeoffSlowFrac * c->hover.thr ? p->takeoffRamp : p->takeoffRampSlow;
         c->thrOut = clampf(c->thrOut + ramp * c->hover.thr * dt, 0.0f, cap);
@@ -531,7 +546,13 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
                            in->rpm >= p->rpmLiftFrac * c->rpmHover;
         // no lift-off is possible far below hover thrust: that keeps a drifting estimate from faking one
         const bool thrustOk = c->thrOut >= p->liftoffThrFrac * c->hover.thr;
-        if (c->fixAbove >= 2 && rpmOk && thrustOk) {
+        const bool accLift = c->zFree > p->liftoffDz && c->vzFree > p->liftoffVz;
+        if ((c->fixAbove >= 2 || accLift) && rpmOk && thrustOk) {
+            if (accLift && c->fixAbove < 2) {
+                // the camera has not caught up: start from what the accelerometer says
+                const float dx[3] = { c->zFree, c->vzFree, 0.0f };
+                estCorrect(e, dx, e->head);
+            }
             const float vzSp = vzForZ(c, c->cmdZRef, c->cmdVzFf);
             bumpless(c, c->thrOut, in->cosTilt, vzSp);
             // the bias learnt on the floor was at idle and the accelerometer offset model is only so good at
