@@ -237,7 +237,7 @@ static void rotate(float R[3][3], const float w[3], float dt)
     }
 }
 
-enum { SC_HOLD, SC_STEP, SC_YAW, SC_VISLOSS, SC_CMDLOSS };
+enum { SC_HOLD, SC_STEP, SC_YAW, SC_VISLOSS, SC_CMDLOSS, SC_STALL };
 
 static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
 {
@@ -283,7 +283,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         const float t = n * dt;
         const uint32_t now = 1000000u + (uint32_t)(n * 2000);
         // ---- host
-        bool linkOn = !(scenario == SC_CMDLOSS && t > 10.0f);
+        bool linkOn = !(scenario == SC_CMDLOSS && t > 10.0f) && !(scenario == SC_STALL && t >= 10.0f && t < 10.4f);
         bool visOn = !(scenario == SC_VISLOSS && t > 10.0f) && linkOn;
         if (t > 0.5f) {
             engaged = true;
@@ -377,7 +377,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         }
         // ---- log (vision frame)
         const float vx = co * s.p[0] - so * s.p[1], vy = so * s.p[0] + co * s.p[1];
-        if (t > 4.0f && t < 10.0f && scenario != SC_STEP) {
+        if (t > 4.0f && t < (scenario == SC_STALL ? 14.0f : 10.0f) && scenario != SC_STEP) {
             const float e[3] = { vx - sp.p[0], vy - sp.p[1], s.p[2] - sp.p[2] };
             for (int i = 0; i < 3; i++) {
                 log->sumE2[i] += e[i] * e[i];
@@ -408,7 +408,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         }
         holdX = vx; holdY = vy;
         (void)tAngle;
-        if (verbose && n % 500 == 0) {
+        if (verbose && (n % 500 == 0 || (getenv("POS_FINE") && t > 9.9f && t < 11.0f && n % 25 == 0))) {
             printf("  t %5.1f mode %d alt %d xyz %6.3f %6.3f %6.3f est %6.3f %6.3f yaw %6.2f off %5.2f thr %.3f\n", t,
                    pc.mode, alt.state, vx, vy, s.p[2], pc.est[0].x[0], pc.est[1].x[0], pc.yaw, pc.yawOffset, thrCmd);
         }
@@ -444,6 +444,10 @@ static void testClosedLoop(void)
         const int vl = simRun((posLoopAtt_e)a, SC_VISLOSS, &L, false);
         printf("closed loop %s vision loss at 10 s: on the floor %d\n", attName[a], vl);
         CHECK(vl, "%s visloss lands", attName[a]);
+        const int st = simRun((posLoopAtt_e)a, SC_STALL, &L, false);
+        printf("closed loop %s host stall 0.4 s (no commands, no fixes): max xy %.4f m, rms z %.4f, on the floor %d\n",
+               attName[a], L.maxE, sqrtf(L.sumE2[2] / L.n), st);
+        CHECK(!st && L.maxE < 0.06f && sqrtf(L.sumE2[2] / L.n) < 0.03f, "%s rides through a host stall", attName[a]);
         const int cl = simRun((posLoopAtt_e)a, SC_CMDLOSS, &L, false);
         printf("closed loop %s host loss at 10 s: on the floor %d\n", attName[a], cl);
         CHECK(cl, "%s cmdloss lands", attName[a]);

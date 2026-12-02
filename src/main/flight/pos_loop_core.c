@@ -105,16 +105,16 @@ void posLoopParamsDefaults(posLoopParams_t *p)
     p->yawRateMax = 30.0f * DEG;
     p->exMax = 1.0f;
     p->vMax = 1.0f;
-    p->accNoise = 0.5f;
-    p->biasNoise = 0.1f;
+    p->accNoise = 0.2f;
+    p->biasNoise = 0.05f;
     p->biasMax = 1.0f;           // as the vertical channel's: a VIO scale error must not limit-cycle through it
     p->fixSigma = 0.015f;
     p->fixGate = 5.0f;
     p->zuptSigma = 0.02f;
     p->yawGain = 0.1f;
     p->yawGate = 30.0f * DEG;
-    p->fixTimeout = 0.5f;
-    p->cmdTimeout = 0.5f;
+    p->fixTimeout = 0.7f;           // a stalled host (0.2-0.4 s) plus a lost frame rides through on the IMU
+    p->cmdTimeout = 0.8f;
     p->stickRelease = 0.15f;
 }
 
@@ -428,9 +428,17 @@ void posLoopCoreUpdate(posLoopCore_t *c, altLoopCore_t *alt, const posLoopInput_
 
     if (posLoopCoreActive(c)) {
         const posLoopSetpoint_t *s = mode == POS_MODE_TRACK ? &c->sp : &c->hold;
-        float xd[3] = { s->p[0], s->p[1], s->p[2] };
-        float vd[3] = { s->v[0], s->v[1], s->v[2] };
-        float ad[3] = { s->a[0], s->a[1], s->a[2] };
+        // between and across late host frames (a stalled host, lost frames) the setpoint coasts on its velocity
+        const float age = mode == POS_MODE_TRACK ? clampf((int32_t)(in->nowUs - c->cmdRxUs) * 1e-6f, 0.0f, p->cmdTimeout)
+                                                 : 0.0f;
+        const float aKeep = age < 0.1f ? 1.0f : 0.0f;
+        float xd[3], vd[3], ad[3];
+        for (int i = 0; i < 3; i++) {
+            xd[i] = s->p[i] + s->v[i] * age;
+            vd[i] = s->v[i];
+            ad[i] = s->a[i] * aKeep;
+        }
+        const float yawD = s->yaw + (mode == POS_MODE_TRACK ? s->yawRate * age : 0.0f);
         // position error limits: the force law never sees more than exMax across or the climb a z step would make
         const float ex = x[0] - xd[0], ey = x[1] - xd[1];
         const float eh = sqrtf(sq(ex) + sq(ey));
@@ -444,7 +452,7 @@ void posLoopCoreUpdate(posLoopCore_t *c, altLoopCore_t *alt, const posLoopInput_
             vd[2] = v[2];
             ad[2] = 0.0f;
         }
-        const float b1d[3] = { cosf(s->yaw), sinf(s->yaw), 0.0f };
+        const float b1d[3] = { cosf(yawD), sinf(yawD), 0.0f };
         posLoopLee(k, x, v, xd, vd, ad, b1d, c->Rv, dt, &c->integ, &c->lee);
         if (!thrustHere) {
             const float fz = verticalForceNow(c, alt);
