@@ -135,6 +135,7 @@ typedef struct {
     float visLossAt;        // s: vision stops (0 = never)
     float visGapFrom, visGapTo; // s: vision pauses (0 = never)
     float cmdLossAt;        // s: host stops (0 = never)
+    float cmdGapFrom, cmdGapTo; // s: the host stalls, no frames (0 = never)
     float landAt;           // s: host commands landing (0 = never)
     float zRef;
     float duration;
@@ -250,7 +251,8 @@ static simResult_t runSim(const simCfg_t *s)
             }
         }
         // the Mac sends a frame every 50 ms
-        if (t >= nextFrame && (s->cmdLossAt <= 0 || t < s->cmdLossAt) && linkN < MAXQ) {
+        const bool stalled = s->cmdGapTo > 0 && t >= s->cmdGapFrom && t < s->cmdGapTo;
+        if (t >= nextFrame && !stalled && (s->cmdLossAt <= 0 || t < s->cmdLossAt) && linkN < MAXQ) {
             frame_t f = { 0 };
             f.tDeliver = t + s->linkMin + (float)urand() * (s->linkMax - s->linkMin);
             f.nFix = readyN;
@@ -429,6 +431,41 @@ static void testLinkLoss(void)
     CHECK(r.touchdowns == 1 && r.disarmed && r.disarmT < 16.0f, "link loss lands and disarms");
 }
 
+// the Mac's controller can stall 0.2-0.4 s under load: no frames, neither commands nor fixes
+static void testHostStall(void)
+{
+    const float gaps[] = { 0.2f, 0.4f };
+    for (unsigned i = 0; i < 2; i++) {
+        simCfg_t s = baseCfg();
+        s.duration = 20.0f;
+        s.cmdGapFrom = 12.0f;
+        s.cmdGapTo = 12.0f + gaps[i];
+        s.holdFrom = 10.0f;
+        s.holdTo = 20.0f;
+        const simResult_t r = runSim(&s);
+        printf("host stall %.1f s in the air: touchdowns %d, disarmed %d, state %d, hold z %.3f sd %.4f max %.3f\n",
+               gaps[i], r.touchdowns, r.disarmed, r.stateEnd, r.zMean, r.zSd, r.zMax);
+        CHECK(r.touchdowns == 0 && !r.disarmed && r.stateEnd == ALT_STATE_FLY && r.zMax < 0.03f,
+              "a %.1f s host stall rides through", gaps[i]);
+    }
+}
+
+// commands back within cmdRecover of a failsafe landing: it flies on (as after a vision gap)
+static void testHostGapRecover(void)
+{
+    simCfg_t s = baseCfg();
+    s.duration = 25.0f;
+    s.cmdGapFrom = 12.0f;
+    s.cmdGapTo = 13.4f;         // 1.4 s: the 0.8 s timeout starts a landing, the host is back 0.6 s into it
+    s.holdFrom = 18.0f;
+    s.holdTo = 25.0f;
+    const simResult_t r = runSim(&s);
+    printf("host gap 1.4 s in the air: touchdowns %d, disarmed %d, state %d, hold z %.3f\n", r.touchdowns, r.disarmed,
+           r.stateEnd, r.zMean);
+    CHECK(r.touchdowns == 0 && !r.disarmed && r.stateEnd == ALT_STATE_FLY && fabsf(r.zMean - 0.33f) < 0.01f,
+          "a host back within cmd_recover: the landing stops, back to 0.33 m");
+}
+
 static void testTakeoffVisionGap(void)
 {
     simCfg_t s = baseCfg();
@@ -456,6 +493,8 @@ int main(int argc, char **argv)
     testVisionGapAir();
     testVisionLoss();
     testLinkLoss();
+    testHostStall();
+    testHostGapRecover();
     testBlindBias();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;

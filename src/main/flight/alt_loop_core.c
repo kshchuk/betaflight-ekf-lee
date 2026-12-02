@@ -90,8 +90,9 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->rpmLiftFrac = 0.8f;
     p->blindThrMin = 0.85f;
     p->blindThrMax = 0.92f;
-    p->cmdTimeout = 0.5f;
+    p->cmdTimeout = 0.8f;           // a stalled host (0.2-0.4 s) plus a lost frame must not land it
     p->fixTimeout = 1.5f;
+    p->cmdRecover = 2.0f;
 }
 
 /* ---------------------------------------------------------------- estimator */
@@ -621,8 +622,10 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
     }
 
     case ALT_STATE_LAND:
-        if (c->failsafe == ALT_FS_FIX && fixOk && cmdOk && !c->cmdLand) {
-            // the camera is back and the host never left: fly on (the Mac recovers rather than gives up)
+        if (c->failsafe && !(c->failsafe & ~(ALT_FS_FIX | ALT_FS_CMD)) && fixOk && cmdOk && !c->cmdLand &&
+            (!(c->failsafe & ALT_FS_CMD) || c->stateTime < p->cmdRecover)) {
+            // the camera and the host are back and the host never asked to land: fly on (the Mac recovers rather
+            // than gives up). A host silent into the landing for longer than cmdRecover stays latched.
             c->failsafe = 0;
             c->blindTime = 0.0f;
             setState(c, ALT_STATE_FLY);

@@ -115,6 +115,7 @@ typedef struct altLoopParams_s {
     // failsafe
     float cmdTimeout;       // s
     float fixTimeout;       // s
+    float cmdRecover;       // s: a host back within this long into a failsafe landing flies on (later: latched)
 } altLoopParams_t;
 
 typedef struct altLoopInput_s {
