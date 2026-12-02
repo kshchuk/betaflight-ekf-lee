@@ -155,6 +155,7 @@ typedef struct {
     float zAtEnd;
     uint8_t stateEnd;
     bool falseTouchdown;
+    float zCut;             // m: the highest true height at which the motors were stopped (0: never in the air)
 } simResult_t;
 
 #define MAXQ 64
@@ -214,6 +215,9 @@ static simResult_t runSim(const simCfg_t *s)
             }
         }
         if (!armed) {
+            if (thrCmd > 0.0f && z > r.zCut) {
+                r.zCut = z;
+            }
             thrCmd = 0.0f;
         }
         if (t < s->holdFrom && z > r.zPeakTakeoff) {
@@ -285,7 +289,11 @@ static simResult_t runSim(const simCfg_t *s)
             accN = 0;
             const uint16_t lo = c.liftoffs, td = c.touchdowns;
             const float out = altLoopCoreUpdate(&c, &in);
+            const float thrPrev = thrCmd;
             thrCmd = altLoopCoreActive(&c) ? out : 0.0f;
+            if (thrPrev > 0.0f && thrCmd <= 0.0f && z > r.zCut) {
+                r.zCut = z;
+            }
             if (c.liftoffs != lo) {
                 r.liftoffT = t;
             }
@@ -480,6 +488,27 @@ static void testTakeoffVisionGap(void)
     CHECK(fabsf(r.zMean - 0.33f) < 0.01f, "then holds 0.33 m (%.3f)", r.zMean);
 }
 
+// the host gone (no commands, no fixes) during the take-off, before or just after the true lift-off that the loop
+// has not seen yet: the motors never stop in the air; it comes down blind, then the touchdown stops and disarms it
+static void testTakeoffHostLoss(void)
+{
+    const float lossAt[] = { 0.9f, 1.2f, 1.5f, 1.8f, 1.9f, 2.0f };
+    for (unsigned i = 0; i < sizeof(lossAt) / sizeof(lossAt[0]); i++) {
+        simCfg_t s = baseCfg();
+        s.duration = 12.0f;
+        s.cmdLossAt = lossAt[i];
+        s.holdFrom = 11.0f;
+        s.holdTo = 12.0f;
+        const simResult_t r = runSim(&s);
+        printf("host loss at %.1f s in the take-off: true lift %.2f, peak z %.3f, lift-offs %d, touchdowns %d, "
+               "disarmed %d at %.2f, motors stopped at z %.3f\n", lossAt[i], r.trueLiftT, r.zPeakTakeoff, r.liftoffs,
+               r.touchdowns, r.disarmed, r.disarmT, r.zCut);
+        CHECK(r.zCut < 0.01f, "host loss at %.1f s: the motors stop on the floor (z %.3f)", lossAt[i], r.zCut);
+        CHECK(r.disarmed && r.zAtEnd < 0.01f, "host loss at %.1f s: down and disarmed", lossAt[i]);
+        CHECK(r.zPeakTakeoff < 0.3f, "host loss at %.1f s: no climb-away (peak %.3f m)", lossAt[i], r.zPeakTakeoff);
+    }
+}
+
 int main(int argc, char **argv)
 {
     verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -495,6 +524,7 @@ int main(int argc, char **argv)
     testLinkLoss();
     testHostStall();
     testHostGapRecover();
+    testTakeoffHostLoss();
     testBlindBias();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;

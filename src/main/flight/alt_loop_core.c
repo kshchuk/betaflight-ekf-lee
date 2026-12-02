@@ -537,6 +537,17 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
 
     case ALT_STATE_TAKEOFF: {
         if (c->failsafe || c->cmdLand || !fixOk) {
+            // past the thrust that can lift it, it may be in the air before the lift-off is seen (the fixes come
+            // late, or not at all with the host gone): never stop the motors there. Come down as from FLY, blind
+            // without the camera; the touchdown stops it (and disarms on a failsafe). A vision gap alone under
+            // the slow ramp's thrust goes back to idle and may start again
+            const float liftFrac = (c->failsafe || c->cmdLand) ? p->liftoffThrFrac : p->takeoffSlowFrac;
+            if (c->thrOut * maxf(in->cosTilt, 0.7f) >= liftFrac * c->hover.thr) {
+                c->failsafe |= ALT_FS_FIX;     // the estimate was held on the floor through the take-off: blind
+                bumpless(c, c->thrOut, in->cosTilt, -p->landVz);
+                setState(c, ALT_STATE_LAND);
+                break;
+            }
             c->thrOut = 0.0f;
             setState(c, ALT_STATE_GROUND);      // a vision gap before lift-off: back to idle, it may start again
             break;
@@ -633,7 +644,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             break;
         }
         c->thrOut = controlVz(c, -p->landVz, in->cosTilt, dt);
-        if (!fixOk) {
+        if (!fixOk || (c->failsafe & ALT_FS_FIX)) {
             // blind: the climb rate is dead reckoning and drifts with the bias error. Keep the thrust in a band
             // under hover: the top closes from hover to blindThrMax over 3 s, so it always comes down (a good
             // estimate still lands at landVz), never faster than about 1.5 m/s^2
