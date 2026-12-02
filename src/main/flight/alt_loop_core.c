@@ -531,9 +531,9 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             setState(c, ALT_STATE_GROUND);
             break;
         }
-        // the accelerometer alone, from where the floor stops moving the bias: a lift-off shows here before the
-        // camera (which is 100-200 ms late) sees it
-        if (c->thrOut > p->zuptBiasFrac * c->hover.thr) {
+        // the accelerometer alone, once the thrust is at the hover estimate (it cannot lift before; below, the offset
+        // model's error would integrate into a fake climb): a lift-off shows here before the camera, 100-200 ms late
+        if (c->thrOut * maxf(in->cosTilt, 0.7f) >= c->hover.thr) {
             c->vzFree += c->accCorr * dt;
             c->zFree += c->vzFree * dt;
         } else {

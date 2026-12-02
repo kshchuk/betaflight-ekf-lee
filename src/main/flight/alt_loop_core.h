@@ -179,7 +179,7 @@ typedef struct altLoopCore_s {
     float stateTime;        // s in the current state
     float contactTime;      // s of ground contact
     uint8_t fixAbove;       // consecutive fixes above the floor during the take-off
-    float vzFree, zFree;    // take-off: accelerometer-only climb rate and height since near-hover thrust
+    float vzFree, zFree;    // take-off: accelerometer-only climb rate and height since hover thrust
     float impactTime;       // s left in the window after an impact
     float accImpactLpf;     // m/s^2: 10 ms mean of the corrected vertical acceleration
     float vzSlow;           // m/s: 50 ms mean climb rate (before an impact)
