@@ -119,6 +119,9 @@ typedef enum {
     DEBUG_MAG_CALIB,
     DEBUG_MAG_TASK_RATE,
     DEBUG_EZLANDING,
+#ifdef USE_ALT_LOOP
+    DEBUG_ALT_LOOP,
+#endif
     DEBUG_COUNT
 } debugType_e;
 

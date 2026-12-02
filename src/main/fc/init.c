@@ -98,6 +98,10 @@
 #include "hil/hil_sih.h"
 #endif
 
+#ifdef USE_ALT_LOOP
+#include "flight/alt_loop.h"
+#endif
+
 #include "flight/failsafe.h"
 #include "flight/imu.h"
 #include "flight/mixer.h"
@@ -871,6 +875,10 @@ void init(void)
 
 #ifdef USE_HIL_SIH
     hilSihInit();   // the on-board model: after the sensors and the motor device
+#endif
+
+#ifdef USE_ALT_LOOP
+    altLoopInit();
 #endif
 
 #ifdef USE_RCDEVICE

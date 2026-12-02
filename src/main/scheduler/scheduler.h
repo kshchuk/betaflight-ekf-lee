@@ -182,6 +182,9 @@ typedef enum {
 #ifdef USE_HIL_SIH
     TASK_HIL_SIH,
 #endif
+#ifdef USE_ALT_LOOP
+    TASK_ALT_LOOP,
+#endif
 
     /* Count of real tasks */
     TASK_COUNT,

@@ -41,6 +41,10 @@
 #include "hil/hil_sih.h"
 #endif
 
+#ifdef USE_ALT_LOOP
+#include "flight/alt_loop.h"
+#endif
+
 #include "acceleration.h"
 
 FAST_DATA_ZERO_INIT acc_t acc;                       // acc access functions
@@ -88,6 +92,10 @@ void accUpdate(timeUs_t currentTimeUs)
     }
 
     applyAccelerationTrims(accelerationRuntime.accelerationTrims);
+
+#ifdef USE_ALT_LOOP
+    altLoopAccSample(acc.accADC, acc.dev.acc_1G);  // the vertical channel takes every sample, before the low-pass
+#endif
 
     for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
         const float val = acc.accADC[axis];

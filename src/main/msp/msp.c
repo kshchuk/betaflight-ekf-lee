@@ -96,6 +96,10 @@
 #include "hil/hil_sih.h"
 #endif
 
+#ifdef USE_ALT_LOOP
+#include "flight/alt_loop.h"
+#endif
+
 #include "io/asyncfatfs/asyncfatfs.h"
 #include "io/beeper.h"
 #include "io/flashfs.h"
@@ -4384,6 +4388,10 @@ mspResult_e mspFcProcessCommand(mspDescriptor_t srcDesc, mspPacket_t *cmd, mspPa
 #ifdef USE_HIL_SIH
     } else if ((ret = hilSihMspCommand(srcDesc, cmdMSP, src, dst)) != MSP_RESULT_CMD_UNKNOWN) {
         /* ret: MSP2_HIL_STATE, MSP2_HIL_CMD, MSP2_HIL_INFO */;
+#endif
+#ifdef USE_ALT_LOOP
+    } else if ((ret = altLoopMspCommand(cmdMSP, src, dst)) != MSP_RESULT_CMD_UNKNOWN) {
+        /* ret: MSP2_ALT_LOOP */;
 #endif
     } else if (cmdMSP == MSP_SET_PASSTHROUGH) {
         mspFcSetPassthroughCommand(dst, src, mspPostProcessFn);

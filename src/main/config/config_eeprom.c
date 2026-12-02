@@ -32,7 +32,7 @@
 #include "config/config_eeprom.h"
 #include "config/config_streamer.h"
 #include "pg/pg.h"
-#ifdef USE_HIL_SIH
+#if defined(USE_HIL_SIH) || defined(USE_ALT_LOOP)
 #include "pg/pg_ids.h"
 #endif
 #include "config/config.h"
@@ -442,6 +442,10 @@ bool loadEEPROM(void)
             // The HIL parameter group is new to a config written by the flight build: take its defaults and keep
             // the rest of the flight config instead of resetting everything.
             if (pgN(reg) != PG_HIL_SIH_CONFIG)
+#endif
+#ifdef USE_ALT_LOOP
+            // the same for the vertical channel's group
+            if (pgN(reg) != PG_ALT_LOOP_CONFIG)
 #endif
             {
                 success = false;

@@ -63,6 +63,10 @@
 #include "hil/hil_sih.h"
 #endif
 
+#ifdef USE_ALT_LOOP
+#include "flight/alt_loop.h"
+#endif
+
 #include "flight/failsafe.h"
 #include "flight/gps_rescue.h"
 
@@ -786,7 +790,10 @@ bool processRx(timeUs_t currentTimeUs)
         failsafeStartMonitoring();
     }
 
-    const bool throttleActive = calculateThrottleStatus() != THROTTLE_LOW;
+    bool throttleActive = calculateThrottleStatus() != THROTTLE_LOW;
+#ifdef USE_ALT_LOOP
+    throttleActive = throttleActive || altLoopIsActive();   // the receiver's throttle is not what flies
+#endif
     const uint8_t throttlePercent = calculateThrottlePercentAbs();
     const bool launchControlActive = isLaunchControlActive();
 

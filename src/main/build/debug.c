@@ -117,4 +117,7 @@ const char * const debugModeNames[DEBUG_COUNT] = {
     "MAG_CALIB",
     "MAG_TASK_RATE",
     "EZLANDING",
+#ifdef USE_ALT_LOOP
+    "ALT_LOOP",
+#endif
 };

@@ -63,6 +63,10 @@
 #include "hil/hil_sih.h"
 #endif
 
+#ifdef USE_ALT_LOOP
+#include "flight/alt_loop.h"
+#endif
+
 #include "io/asyncfatfs/asyncfatfs.h"
 #include "io/beeper.h"
 #include "io/dashboard.h"
@@ -461,6 +465,9 @@ task_attribute_t task_attributes[TASK_COUNT] = {
 #ifdef USE_HIL_SIH
     [TASK_HIL_SIH] = DEFINE_TASK("HIL_SIH", NULL, NULL, hilSihTask, TASK_PERIOD_HZ(1000), TASK_PRIORITY_MEDIUM),
 #endif
+#ifdef USE_ALT_LOOP
+    [TASK_ALT_LOOP] = DEFINE_TASK("ALT_LOOP", NULL, NULL, altLoopTask, TASK_PERIOD_HZ(500), TASK_PRIORITY_MEDIUM),
+#endif
 };
 
 task_t *getTask(unsigned taskId)
@@ -639,5 +646,8 @@ void tasksInit(void)
 
 #ifdef USE_HIL_SIH
     setTaskEnabled(TASK_HIL_SIH, true);
+#endif
+#ifdef USE_ALT_LOOP
+    setTaskEnabled(TASK_ALT_LOOP, sensors(SENSOR_ACC));
 #endif
 }

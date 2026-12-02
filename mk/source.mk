@@ -216,6 +216,14 @@ HIL_SIH_SPEED_SRC = \
             hil/hil_sih_model.c
 endif
 
+# On-board vertical channel (OPTIONS=USE_ALT_LOOP or EXTRA_FLAGS=-DUSE_ALT_LOOP): height estimator, hover thrust,
+# land detector and height control, engaged by the host over MSP2_ALT_LOOP. Without it the flight build is unchanged.
+ifneq ($(filter USE_ALT_LOOP,$(OPTIONS))$(findstring -DUSE_ALT_LOOP,$(EXTRA_FLAGS)),)
+COMMON_SRC += \
+            flight/alt_loop.c \
+            flight/alt_loop_core.c
+endif
+
 ifneq ($(SIMULATOR_BUILD),yes)
 
 COMMON_SRC += \

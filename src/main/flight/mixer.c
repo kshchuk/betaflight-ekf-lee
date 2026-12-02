@@ -53,6 +53,10 @@
 #include "flight/pid.h"
 #include "flight/rpm_filter.h"
 
+#ifdef USE_ALT_LOOP
+#include "flight/alt_loop.h"
+#endif
+
 #include "io/gps.h"
 
 #include "pg/rx.h"
@@ -661,6 +665,13 @@ FAST_CODE_NOINLINE void mixTable(timeUs_t currentTimeUs)
     if (throttleBoost > 0.0f) {
         const float throttleHpf = throttle - pt1FilterApply(&throttleLpf, throttle);
         throttle = constrainf(throttle + throttleBoost * throttleHpf, 0.0f, 1.0f);
+    }
+#endif
+
+#ifdef USE_ALT_LOOP
+    // the on-board vertical channel owns the throttle while engaged; thrust linearisation and dynamic idle still apply
+    if (altLoopIsActive()) {
+        throttle = altLoopGetThrottle();
     }
 #endif
 

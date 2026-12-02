@@ -132,6 +132,10 @@
 #ifdef USE_HIL_SIH
 #include "hil/hil_sih.h"
 #endif
+
+#ifdef USE_ALT_LOOP
+#include "flight/alt_loop.h"
+#endif
 #include "telemetry/telemetry.h"
 
 #include "settings.h"
@@ -1799,6 +1803,31 @@ const clivalue_t valueTable[] = {
     { "box_user_2_name", VAR_UINT8 | HARDWARE_VALUE | MODE_STRING, .config.string = { 1, MAX_BOX_USER_NAME_LENGTH, STRING_FLAGS_NONE }, PG_MODE_ACTIVATION_CONFIG, offsetof(modeActivationConfig_t, box_user_2_name) },
     { "box_user_3_name", VAR_UINT8 | HARDWARE_VALUE | MODE_STRING, .config.string = { 1, MAX_BOX_USER_NAME_LENGTH, STRING_FLAGS_NONE }, PG_MODE_ACTIVATION_CONFIG, offsetof(modeActivationConfig_t, box_user_3_name) },
     { "box_user_4_name", VAR_UINT8 | HARDWARE_VALUE | MODE_STRING, .config.string = { 1, MAX_BOX_USER_NAME_LENGTH, STRING_FLAGS_NONE }, PG_MODE_ACTIVATION_CONFIG, offsetof(modeActivationConfig_t, box_user_4_name) },
+#endif
+
+#ifdef USE_ALT_LOOP
+// PG_ALT_LOOP_CONFIG: the on-board vertical channel (flight/alt_loop.h has the units)
+    { "alt_loop_enable", VAR_UINT8 | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, enabled) },
+    { "alt_loop_acc_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, accNoise) },
+    { "alt_loop_bias_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, biasNoise) },
+    { "alt_loop_fix_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 500 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, fixSigmaMm) },
+    { "alt_loop_fix_gate", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 20 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, fixGate) },
+    { "alt_loop_acc_thr_k", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 3000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, accThrK) },
+    { "alt_loop_acc_thr_knee", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, accThrKnee) },
+    { "alt_loop_hover", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 900 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, hover) },
+    { "alt_loop_thr_expo", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 10, 20 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, thrExpo) },
+    { "alt_loop_kp_z", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, kpZ) },
+    { "alt_loop_kp_vz", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, kpVz) },
+    { "alt_loop_ki_vz", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, kiVz) },
+    { "alt_loop_vz_up", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 50, 3000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, vzMaxUp) },
+    { "alt_loop_vz_down", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 50, 3000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, vzMaxDown) },
+    { "alt_loop_thr_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 1000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, thrMax) },
+    { "alt_loop_land_vz", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 50, 1500 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, landVz) },
+    { "alt_loop_impact", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, impactAcc) },
+    { "alt_loop_cmd_timeout", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 5000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, cmdTimeoutMs) },
+    { "alt_loop_fix_timeout", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 5000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, fixTimeoutMs) },
+    { "alt_loop_link_delay", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, linkDelayMs) },
+    { "alt_loop_land_disarm", VAR_UINT8 | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, landDisarm) },
 #endif
 
 #ifdef USE_HIL_SIH
