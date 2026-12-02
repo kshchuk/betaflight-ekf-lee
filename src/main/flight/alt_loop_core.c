@@ -91,7 +91,7 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->blindThrMin = 0.85f;
     p->blindThrMax = 0.92f;
     p->cmdTimeout = 0.5f;
-    p->fixTimeout = 0.5f;
+    p->fixTimeout = 1.5f;
 }
 
 /* ---------------------------------------------------------------- estimator */
@@ -611,6 +611,14 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
     }
 
     case ALT_STATE_LAND:
+        if (c->failsafe == ALT_FS_FIX && fixOk && cmdOk && !c->cmdLand) {
+            // the camera is back and the host never left: fly on (the Mac recovers rather than gives up)
+            c->failsafe = 0;
+            c->blindTime = 0.0f;
+            setState(c, ALT_STATE_FLY);
+            c->thrOut = controlVz(c, vzForZ(c, c->cmdZRef, c->cmdVzFf), in->cosTilt, dt);
+            break;
+        }
         c->thrOut = controlVz(c, -p->landVz, in->cosTilt, dt);
         if (!fixOk) {
             // blind: the climb rate is dead reckoning and drifts with the bias error. Keep the thrust in a band

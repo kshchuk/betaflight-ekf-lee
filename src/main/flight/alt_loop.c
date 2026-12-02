@@ -64,7 +64,7 @@ PG_RESET_TEMPLATE(altLoopConfig_t, altLoopConfig,
     .landVz = 250,
     .impactAcc = 40,
     .cmdTimeoutMs = 500,
-    .fixTimeoutMs = 500,
+    .fixTimeoutMs = 1500,
     .linkDelayMs = 40,
     .landDisarm = 1,
 );

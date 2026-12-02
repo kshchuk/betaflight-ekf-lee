@@ -369,6 +369,22 @@ static void testLand(void)
     CHECK(r.stateEnd == ALT_STATE_GROUND && r.zAtEnd < 1e-3f, "on the ground, GROUND");
 }
 
+// a vision gap in the air longer than the fix timeout: the failsafe landing starts, then flies on when the fixes return
+static void testVisionGapAir(void)
+{
+    simCfg_t s = baseCfg();
+    s.duration = 25.0f;
+    s.visGapFrom = 12.0f;
+    s.visGapTo = 14.0f;         // 2 s: past the 1.5 s fix timeout
+    s.holdFrom = 18.0f;
+    s.holdTo = 25.0f;
+    const simResult_t r = runSim(&s);
+    printf("vision gap 2 s in the air: touchdowns %d, disarmed %d, hold z %.3f sd %.4f\n", r.touchdowns, r.disarmed,
+           r.zMean, r.zSd);
+    CHECK(r.touchdowns == 0 && !r.disarmed && fabsf(r.zMean - 0.33f) < 0.01f,
+          "a 2 s vision gap in the air: the landing stops when the fixes return, back to 0.33 m");
+}
+
 static void testVisionLoss(void)
 {
     simCfg_t s = baseCfg();
@@ -437,6 +453,7 @@ int main(int argc, char **argv)
     testHold(2.0f);
     testLand();
     testTakeoffVisionGap();
+    testVisionGapAir();
     testVisionLoss();
     testLinkLoss();
     testBlindBias();
