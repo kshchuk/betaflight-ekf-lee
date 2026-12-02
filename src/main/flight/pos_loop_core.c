@@ -86,8 +86,8 @@ void posLoopParamsDefaults(posLoopParams_t *p)
     posLoopGains_t *k = &p->k;
     k->m = 1.0f;
     k->g = G;
-    k->kx[0] = k->kx[1] = 5.0f;     // the Mac's outer loop (autopilot.Gains), now without the link delay
-    k->kv[0] = k->kv[1] = 3.5f;
+    k->kx[0] = k->kx[1] = 4.0f;     // softer than the Mac's outer loop (5, 3.5): on-board fixes hold 3 cm, not 8 (SITL sweep)
+    k->kv[0] = k->kv[1] = 2.5f;
     k->ki[0] = k->ki[1] = 0.75f;    // with c1 2: 1.5 /s^2 on the position error's integral, as the Mac's ki_xy
     k->kx[2] = 10.0f;               // the vertical channel's cascade: kpVz kpZ, kpVz, kiVz (c1 = kpZ)
     k->kv[2] = 5.0f;
