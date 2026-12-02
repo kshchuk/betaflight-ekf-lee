@@ -133,6 +133,7 @@ typedef struct {
     float visSigma;
     float visRate;          // Hz
     float visLossAt;        // s: vision stops (0 = never)
+    float visGapFrom, visGapTo; // s: vision pauses (0 = never)
     float cmdLossAt;        // s: host stops (0 = never)
     float landAt;           // s: host commands landing (0 = never)
     float zRef;
@@ -226,7 +227,11 @@ static simResult_t runSim(const simCfg_t *s)
         accN++;
 
         // vision capture
-        if (t >= nextVis && (s->visLossAt <= 0 || t < s->visLossAt) && visN < MAXQ) {
+        const bool gap = s->visGapTo > 0 && t >= s->visGapFrom && t < s->visGapTo;
+        if (gap && t >= nextVis) {
+            nextVis += 1.0 / s->visRate;
+        }
+        if (!gap && t >= nextVis && (s->visLossAt <= 0 || t < s->visLossAt) && visN < MAXQ) {
             const float lat = s->visLatMin + (float)urand() * (s->visLatMax - s->visLatMin);
             visQ[visN++] = (fix_t){ t + lat, z + s->visSigma * grand(), nowUs + (uint32_t)(2000 * grand()) };
             nextVis += 1.0 / s->visRate;
@@ -378,6 +383,24 @@ static void testVisionLoss(void)
     CHECK(r.disarmed && r.disarmT < 16.0f, "disarmed after the failsafe landing (%.2f s)", r.disarmT);
 }
 
+// a blind landing must come down whatever the bias error (the dead-reckoned climb rate drifts with it)
+static void testBlindBias(void)
+{
+    const float biases[] = { -0.6f, -0.3f, 0.5f, 0.8f };
+    for (unsigned i = 0; i < sizeof(biases) / sizeof(biases[0]); i++) {
+        simCfg_t s = baseCfg();
+        s.duration = 22.0f;
+        s.visLossAt = 12.0f;
+        s.accBias = biases[i];
+        s.holdFrom = 8.0f;
+        s.holdTo = 12.0f;
+        const simResult_t r = runSim(&s);
+        printf("vision loss, accelerometer bias %+.1f: touchdown %.2f s (%d, false %d), disarmed %d at %.2f\n", biases[i], r.touchdownT, r.touchdowns, r.falseTouchdown, r.disarmed, r.disarmT);
+        CHECK(r.touchdowns == 1 && !r.falseTouchdown && r.disarmed && r.disarmT < 18.0f,
+              "blind landing with bias %+.1f m/s^2 touches down and disarms", biases[i]);
+    }
+}
+
 static void testLinkLoss(void)
 {
     simCfg_t s = baseCfg();
@@ -390,6 +413,20 @@ static void testLinkLoss(void)
     CHECK(r.touchdowns == 1 && r.disarmed && r.disarmT < 16.0f, "link loss lands and disarms");
 }
 
+static void testTakeoffVisionGap(void)
+{
+    simCfg_t s = baseCfg();
+    s.duration = 20.0f;
+    s.visGapFrom = 0.9f;        // the take-off ramp starts ~0.6 s in (first fixes and commands at 0.5 s)
+    s.visGapTo = 2.0f;
+    s.holdFrom = 10.0f;
+    s.holdTo = 20.0f;
+    const simResult_t r = runSim(&s);
+    printf("vision gap in the take-off: lift-off %.2f s, disarmed %d, hold z %.3f\n", r.liftoffT, r.disarmed, r.zMean);
+    CHECK(!r.disarmed && r.liftoffs == 1 && r.liftoffT > 2.0f, "a vision gap while spooling up restarts the take-off");
+    CHECK(fabsf(r.zMean - 0.33f) < 0.01f, "then holds 0.33 m (%.3f)", r.zMean);
+}
+
 int main(int argc, char **argv)
 {
     verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -399,8 +436,10 @@ int main(int argc, char **argv)
     testHold(1.0f);
     testHold(2.0f);
     testLand();
+    testTakeoffVisionGap();
     testVisionLoss();
     testLinkLoss();
+    testBlindBias();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

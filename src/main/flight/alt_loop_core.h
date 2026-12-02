@@ -111,6 +111,7 @@ typedef struct altLoopParams_s {
     float landTime;         // ...for this long
     float impactAcc;        // m/s^2: upward jump of the 10 ms mean acceleration that counts as touchdown when descending
     float rpmLiftFrac;      // lift-off needs rpm above this fraction of the learnt hover rpm (0 = not used)
+    float blindThrMin, blindThrMax; // landing without vision: thrust band, fractions of hover
     // failsafe
     float cmdTimeout;       // s
     float fixTimeout;       // s
@@ -183,6 +184,7 @@ typedef struct altLoopCore_s {
     float impactTime;       // s left in the window after an impact
     float accImpactLpf;     // m/s^2: 10 ms mean of the corrected vertical acceleration
     float vzSlow;           // m/s: 50 ms mean climb rate (before an impact)
+    float accFloorLpf;      // m/s^2: 50 ms mean corrected vertical acceleration (the floor's push)
     float rpmHover;         // learnt in flight, 0 = unknown
     float accCorr;          // m/s^2 last bias-corrected vertical acceleration
     uint16_t liftoffs, touchdowns;

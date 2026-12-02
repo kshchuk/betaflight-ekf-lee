@@ -87,6 +87,8 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->landTime = 0.3f;
     p->impactAcc = 4.0f;
     p->rpmLiftFrac = 0.8f;
+    p->blindThrMin = 0.85f;
+    p->blindThrMax = 0.95f;
     p->cmdTimeout = 0.5f;
     p->fixTimeout = 0.5f;
 }
@@ -418,6 +420,10 @@ static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, float dt)
     // commanded down with thrust well below hover, yet not descending: the floor holds it
     const bool lowThrust = c->thrOut * maxf(cosTilt, 0.7f) <= p->landThrFrac * c->hover.thr;
     const bool notDescending = vz > -p->landVzTol;
+    // the floor carries it: below hover thrust the air would pull it down (pred < 0), the floor holds the
+    // acceleration near zero. Needs no climb rate, so it also works on a blind (vision lost) landing.
+    const float pred = altLoopHoverPredictAcc(p, c->hover.thr, c->thrLag * maxf(cosTilt, 0.7f));
+    const bool floorPush = nearFloor && pred < -0.3f && c->accFloorLpf - pred > maxf(0.3f, -0.5f * pred);
     if (c->accImpactLpf > p->impactAcc && c->vzSlow < -0.1f && nearFloor) {
         c->impactTime = IMPACT_WINDOW_S;
     }
@@ -426,7 +432,7 @@ static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, float dt)
         if (fabsf(vz) < 2.0f * p->landVzTol) {
             c->contactTime += dt * (p->landTime / IMPACT_STILL_S);
         }
-    } else if (lowThrust && notDescending) {
+    } else if ((lowThrust && notDescending) || floorPush) {
         c->contactTime += dt;
     } else {
         c->contactTime = maxf(0.0f, c->contactTime - 2.0f * dt);
@@ -453,6 +459,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
     c->accCorr = in->accUp + comp;
     c->accImpactLpf += (c->accCorr - c->accImpactLpf) * dt / (0.005f + dt);
     c->vzSlow += (e->x[1] - c->vzSlow) * dt / (0.05f + dt);
+    c->accFloorLpf += (c->accCorr - c->accFloorLpf) * dt / (0.05f + dt);
 
     const bool cmdOk = c->cmdSeen && (int32_t)(in->nowUs - c->cmdRxUs) < (int32_t)(p->cmdTimeout * 1e6f);
     const bool fixOk = e->initialised && (int32_t)(in->nowUs - e->lastFixUs) < (int32_t)(p->fixTimeout * 1e6f);
@@ -487,8 +494,8 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         if (!cmdOk) {
             c->failsafe |= ALT_FS_CMD;
         }
-        if (!fixOk && (airborne || c->state == ALT_STATE_TAKEOFF)) {
-            c->failsafe |= ALT_FS_FIX;
+        if (!fixOk && airborne) {
+            c->failsafe |= ALT_FS_FIX;      // (on the floor or spooling up a vision gap only stops the take-off)
         }
         if (in->rxFailsafe) {
             c->failsafe |= ALT_FS_RX;
@@ -526,9 +533,9 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         break;
 
     case ALT_STATE_TAKEOFF: {
-        if (c->failsafe || c->cmdLand) {
+        if (c->failsafe || c->cmdLand || !fixOk) {
             c->thrOut = 0.0f;
-            setState(c, ALT_STATE_GROUND);
+            setState(c, ALT_STATE_GROUND);      // a vision gap before lift-off: back to idle, it may start again
             break;
         }
         // the accelerometer alone, once the thrust is at the hover estimate (it cannot lift before; below, the offset
@@ -603,6 +610,12 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
 
     case ALT_STATE_LAND:
         c->thrOut = controlVz(c, -p->landVz, in->cosTilt, dt);
+        if (!fixOk) {
+            // blind: the climb rate is dead reckoning and drifts with the bias error. Keep the thrust in a band
+            // under hover so it always comes down, never faster than about 1.5 m/s^2
+            const float k = 1.0f / maxf(in->cosTilt, 0.7f);
+            c->thrOut = clampf(c->thrOut, p->blindThrMin * c->hover.thr * k, p->blindThrMax * c->hover.thr * k);
+        }
         if (touchdown(c, in->cosTilt, nearFloor, dt)) {
             c->touchdowns++;
             c->thrOut = 0.0f;
