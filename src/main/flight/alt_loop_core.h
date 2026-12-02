@@ -185,6 +185,7 @@ typedef struct altLoopCore_s {
     float accImpactLpf;     // m/s^2: 10 ms mean of the corrected vertical acceleration
     float vzSlow;           // m/s: 50 ms mean climb rate (before an impact)
     float accFloorLpf;      // m/s^2: 50 ms mean corrected vertical acceleration (the floor's push)
+    float blindTime;        // s of landing without vision
     float rpmHover;         // learnt in flight, 0 = unknown
     float accCorr;          // m/s^2 last bias-corrected vertical acceleration
     uint16_t liftoffs, touchdowns;

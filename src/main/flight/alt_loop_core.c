@@ -43,6 +43,7 @@
 static float sq(float x) { return x * x; }
 static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 static float maxf(float a, float b) { return a > b ? a : b; }
+static float minf(float a, float b) { return a < b ? a : b; }
 
 void altLoopParamsDefaults(altLoopParams_t *p)
 {
@@ -88,7 +89,7 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->impactAcc = 4.0f;
     p->rpmLiftFrac = 0.8f;
     p->blindThrMin = 0.85f;
-    p->blindThrMax = 0.95f;
+    p->blindThrMax = 0.92f;
     p->cmdTimeout = 0.5f;
     p->fixTimeout = 0.5f;
 }
@@ -401,6 +402,7 @@ static void setState(altLoopCore_t *c, altLoopState_e s)
     c->fixAbove = 0;
     c->impactTime = 0.0f;
     c->vzFree = c->zFree = 0.0f;
+    c->blindTime = 0.0f;
 }
 
 static void disengage(altLoopCore_t *c)
@@ -612,9 +614,12 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         c->thrOut = controlVz(c, -p->landVz, in->cosTilt, dt);
         if (!fixOk) {
             // blind: the climb rate is dead reckoning and drifts with the bias error. Keep the thrust in a band
-            // under hover so it always comes down, never faster than about 1.5 m/s^2
+            // under hover: the top closes from hover to blindThrMax over 3 s, so it always comes down (a good
+            // estimate still lands at landVz), never faster than about 1.5 m/s^2
+            c->blindTime += dt;
             const float k = 1.0f / maxf(in->cosTilt, 0.7f);
-            c->thrOut = clampf(c->thrOut, p->blindThrMin * c->hover.thr * k, p->blindThrMax * c->hover.thr * k);
+            const float top = 1.0f - (1.0f - p->blindThrMax) * minf(1.0f, c->blindTime / 3.0f);
+            c->thrOut = clampf(c->thrOut, p->blindThrMin * c->hover.thr * k, top * c->hover.thr * k);
         }
         if (touchdown(c, in->cosTilt, nearFloor, dt)) {
             c->touchdowns++;
