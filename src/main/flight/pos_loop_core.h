@@ -183,12 +183,12 @@ bool posLoopCoreActive(const posLoopCore_t *c);
 
 // the ported position controller (FDCL position_control's F, f, Rc), plus the tilt and vertical force limits
 void posLoopLee(const posLoopGains_t *k, const float x[3], const float v[3], const float xd[3], const float vd[3],
-                const float ad[3], const float b1d[3], const float R[3][3], float dt, posLoopInteg_t *I,
+                const float ad[3], const float b1d[3], float R[3][3], float dt, posLoopInteg_t *I,
                 posLoopLeeOut_t *o);
 // Rc from a thrust direction and a heading direction (Lee's b1c construction)
 void posLoopRc(const float b3c[3], const float b1d[3], float Rc[3][3]);
 // e_R = 1/2 vee(Rc' R - R' Rc)
-void posLoopAttError(const float Rc[3][3], const float R[3][3], float eR[3]);
+void posLoopAttError(float Rc[3][3], float R[3][3], float eR[3]);
 // ANGLE-mode targets: Betaflight roll (right down) and pitch (nose down) that point body z along b3c at heading yaw
 void posLoopTiltAngles(const float b3c[3], float yaw, float *roll, float *pitch);
 float posLoopWrapPi(float a);

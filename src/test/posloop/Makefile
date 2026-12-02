@@ -4,7 +4,7 @@ CC      ?= cc
 MAIN    := ../../main
 SRC     := test_pos_loop.c $(MAIN)/flight/pos_loop_core.c $(MAIN)/flight/alt_loop_core.c
 HDR     := $(MAIN)/flight/pos_loop_core.h $(MAIN)/flight/alt_loop_core.h fdcl_vectors.h
-CFLAGS  := -std=gnu17 -O2 -Wall -Wextra -Wshadow -Werror -I$(MAIN) -I.
+CFLAGS  := -std=gnu17 -O2 -Wall -Wextra -Wshadow -Wpedantic -Werror -I$(MAIN) -I.
 
 .PHONY: test clean
 

@@ -65,7 +65,7 @@ static void cross3(const float a[3], const float b[3], float o[3])
     o[2] = a[0] * b[1] - a[1] * b[0];
 }
 static float norm3(const float a[3]) { return sqrtf(dot3(a, a)); }
-static void col(const float M[3][3], int j, float o[3]) { o[0] = M[0][j]; o[1] = M[1][j]; o[2] = M[2][j]; }
+static void col(float M[3][3], int j, float o[3]) { o[0] = M[0][j]; o[1] = M[1][j]; o[2] = M[2][j]; }
 
 float posLoopWrapPi(float a)
 {
@@ -163,7 +163,7 @@ void posLoopRc(const float b3c[3], const float b1d[3], float Rc[3][3])
     }
 }
 
-void posLoopAttError(const float Rc[3][3], const float R[3][3], float eR[3])
+void posLoopAttError(float Rc[3][3], float R[3][3], float eR[3])
 {
     // FDCL attitude_control(): eR = 1/2 vee(Rd' R - R' Rd); vee(S) = (S32, S13, S21)
     float M[3][3];
@@ -178,7 +178,7 @@ void posLoopAttError(const float Rc[3][3], const float R[3][3], float eR[3])
 }
 
 // limits, then f = F . b3 and Rc
-static void leeFinish(const posLoopGains_t *k, const float b1d[3], const float R[3][3], posLoopLeeOut_t *o)
+static void leeFinish(const posLoopGains_t *k, const float b1d[3], float R[3][3], posLoopLeeOut_t *o)
 {
     float *F = o->F;
     o->limited = false;
@@ -208,7 +208,7 @@ static void leeFinish(const posLoopGains_t *k, const float b1d[3], const float R
 }
 
 void posLoopLee(const posLoopGains_t *k, const float x[3], const float v[3], const float xd[3], const float vd[3],
-                const float ad[3], const float b1d[3], const float R[3][3], float dt, posLoopInteg_t *I,
+                const float ad[3], const float b1d[3], float R[3][3], float dt, posLoopInteg_t *I,
                 posLoopLeeOut_t *o)
 {
     for (int i = 0; i < 3; i++) {
