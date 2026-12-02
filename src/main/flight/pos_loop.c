@@ -259,7 +259,7 @@ int posLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
         const uint8_t flags = sbufReadU8(src);
         const uint8_t n = sbufReadU8(src);
         const bool hasSp = flags & 0x08;
-        if (n > 3 || len != 4 + (hasSp ? 22 : 0) + 14 * n) {
+        if (n > 3 || len != 4 + (hasSp ? 22 : 0) + 13 * n) {
             return MSP_RESULT_ERROR;
         }
         // over CRSF the downlink belongs to the IMU telemetry: answer every reply_div-th request or when asked
@@ -299,7 +299,6 @@ int posLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
             const int16_t yawRaw = (int16_t)sbufReadU16(src);
             uint32_t captureUs = sbufReadU32(src);
             const uint8_t sigmaMm = sbufReadU8(src);
-            sbufReadU8(src);
             if (!captureUs) {
                 captureUs = now - posLoopConfig()->linkDelayMs * 1000;
             }

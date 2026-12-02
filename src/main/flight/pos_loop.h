@@ -36,10 +36,11 @@
  *            bit3 a setpoint follows, bit4 reply wanted (over CRSF: reply even off the pos_loop_reply_div cadence)
  *   setpoint (22 bytes, when bit3), body (IMU) point, vision frame z up:
  *     i16 p[3] mm, i16 v[3] mm/s, i16 a[3] mm/s^2, i16 yaw 1e-4 rad, i16 yaw rate 1e-4 rad/s
- *   n x fix (14 bytes), the body (IMU) point:
+ *   n x fix (13 bytes), the body (IMU) point:
  *     i16 x, y, z mm, i16 yaw 1e-4 rad (-32768 = none), u32 captureUs (FC clock, 0 = now - pos_loop_link_delay),
- *     u8 sigma mm (0 = pos_loop_fix_sigma), u8 0
- *   Length 4 + 22 (setpoint) + 14 n: a setpoint and two fixes are 54 bytes, within one CRSF MSP push. The z of the
+ *     u8 sigma mm (0 = pos_loop_fix_sigma)
+ *   Length 4 + 22 (setpoint) + 13 n: a setpoint and two fixes are 52 bytes. One CRSF MSP push (pclink PUSH body
+ *   <= 62 bytes: type, dest, origin, status, the 5-byte MSP v2 header) carries up to 53 bytes of payload. The z of the
  *   setpoint and the fixes also go to the vertical channel (as MSP2_ALT_LOOP's zRef, vzFf and fixes would).
  * Reply (48 bytes):
  *   u8 version, u8 seq, u8 mode, u8 flags, u8 vertical state, u8 vertical flags, u8 vertical failsafe causes, u8 0
