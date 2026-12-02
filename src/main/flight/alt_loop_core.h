@@ -44,7 +44,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ALT_LOOP_HIST_LEN       128         // estimator history: 256 ms at 500 Hz (power of two)
+#define ALT_LOOP_HIST_LEN       256         // estimator history: 512 ms at 500 Hz (power of two)
 #define ALT_LOOP_GRAVITY        9.80665f
 
 typedef enum {

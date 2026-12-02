@@ -56,7 +56,7 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->zuptSigma = 0.02f;
     p->accThrK = 7.2f;
     p->accThrKnee = 0.31f;
-    p->biasMax = 3.0f;
+    p->biasMax = 1.0f;
     p->hoverInit = 0.40f;
     p->hoverMin = 0.15f;
     p->hoverMax = 0.75f;

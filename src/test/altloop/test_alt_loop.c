@@ -73,7 +73,7 @@ static void testDelayedFix(void)
     }
     CHECK(fabsf(c.est.x[0] - zTrue) < 0.01f, "present height from 150 ms old fixes: err %.4f m", c.est.x[0] - zTrue);
     CHECK(fabsf(c.est.x[1] - 0.5f) < 0.03f, "climb rate from late fixes: %.3f m/s", c.est.x[1]);
-    CHECK(altLoopCoreFix(&c, 0.0f, t - 400000, 0.01f, t) == false, "fix older than the history rejected");
+    CHECK(altLoopCoreFix(&c, 0.0f, t - 700000, 0.01f, t) == false, "fix older than the history rejected");
 }
 
 static void testBias(void)
