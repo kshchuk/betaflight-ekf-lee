@@ -435,7 +435,9 @@ static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, float dt)
         if (fabsf(vz) < 2.0f * p->landVzTol) {
             c->contactTime += dt * (p->landTime / IMPACT_STILL_S);
         }
-    } else if ((lowThrust && notDescending) || floorPush) {
+    } else if ((lowThrust && notDescending && nearFloor) || floorPush) {
+        // (near the floor only: at the top of an overshoot the loop also asks for little thrust and the climb rate
+        // passes zero; a touchdown there stops the motors in the air - HIL 20261203)
         c->contactTime += dt;
     } else {
         c->contactTime = maxf(0.0f, c->contactTime - 2.0f * dt);
@@ -529,7 +531,10 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         c->zGround += (e->x[0] - c->zGround) * dt / (0.5f + dt);
         if (c->failsafe) {
             c->disarmRequest = true;    // a dead link on the floor: nothing to land, stop the motors
-        } else if (cmdOk && fixOk && !c->cmdLand && c->cmdZRef > c->zGround + p->takeoffDz) {
+        } else if (cmdOk && fixOk && !c->cmdLand && c->cmdZRef > c->zGround + p->takeoffDz &&
+                   (c->touchdowns == 0 || c->stateTime > 1.0f)) {
+            // after a touchdown the floor's height settles first (zGround lags 0.5 s): a touchdown called in the
+            // air must not start a take-off from up there
             c->thrOut = p->takeoffStart * c->hover.thr;
             setState(c, ALT_STATE_TAKEOFF);
         }
