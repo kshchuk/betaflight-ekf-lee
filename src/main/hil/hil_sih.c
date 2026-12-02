@@ -104,7 +104,7 @@
 #define HIL_VTX_PIT_ATTEMPTS    5
 #define HIL_VIB_REF_RPM         30000.0f
 
-PG_REGISTER_WITH_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig, PG_HIL_SIH_CONFIG, 0);
+PG_REGISTER_WITH_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig, PG_HIL_SIH_CONFIG, 1);
 
 PG_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig,
     .massMg = 29000,
@@ -140,6 +140,8 @@ PG_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig,
     .startYCm = 0,
     .startYawDeg = 0,
     .vtxPit = 1,
+    .accThrK = 0,
+    .accThrKnee = 310,
 );
 
 typedef struct {
@@ -556,6 +558,17 @@ void hilSihOverrideAcc(accDev_t *dev)
     for (int k = 0; k < 3; k++) {
         // the board's stored trims go in here and come out again in Betaflight's applyAccelerationTrims()
         body[k] = hil.model.specificForce[k] * lsbPerMss + hil.accTrim[k];
+    }
+    if (hilSihConfig()->accThrK) {
+        // the real airframe's accelerometer reads below 1 g with the motors on, growing with the throttle
+        float mean = 0.0f;
+        for (int i = 0; i < HIL_SIH_MOTOR_COUNT; i++) {
+            mean += hil.input.cmd[i] * (1.0f / HIL_SIH_MOTOR_COUNT);
+        }
+        const float over = mean - hilSihConfig()->accThrKnee * 0.001f;
+        if (over > 0.0f) {
+            body[Z] -= hilSihConfig()->accThrK * 0.01f * over * lsbPerMss;
+        }
     }
     const float noise = hilSihConfig()->accNoiseUg * 1e-6f * dev->acc_1G;
     if (noise > 0.0f) {

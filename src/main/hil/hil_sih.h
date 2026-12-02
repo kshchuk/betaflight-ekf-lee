@@ -73,6 +73,9 @@ typedef struct hilSihConfig_s {
     int16_t startYCm;               // hil_start_y_cm
     int16_t startYawDeg;            // hil_start_yaw_deg
     uint8_t vtxPit;                 // hil_vtx_pit: also ask the VTX for pit mode (lowest power is always forced)
+    uint16_t accThrK;               // hil_acc_thr_k: 0.01 m/s^2 the accelerometer reads low along body z per unit of
+                                    // mean motor command above hil_acc_thr_knee (the real Meteor75: about 720)
+    uint16_t accThrKnee;            // hil_acc_thr_knee: 0.001 motor command
 } hilSihConfig_t;
 
 PG_DECLARE(hilSihConfig_t, hilSihConfig);

@@ -1867,6 +1867,8 @@ const clivalue_t valueTable[] = {
     { "hil_start_y_cm",         VAR_INT16  | MASTER_VALUE, .config.minmax = { -30000, 30000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, startYCm) },
     { "hil_start_yaw_deg",      VAR_INT16  | MASTER_VALUE, .config.minmax = { -180, 180 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, startYawDeg) },
     { "hil_vtx_pit",            VAR_UINT8  | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, vtxPit) },
+    { "hil_acc_thr_k",          VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 3000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, accThrK) },
+    { "hil_acc_thr_knee",       VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, accThrKnee) },
 #endif
 };
 
