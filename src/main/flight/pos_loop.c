@@ -290,6 +290,11 @@ int posLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
             }
         } else if (enabled) {
             posLoopCoreCommand(&core, engage, land, NULL, now);
+            if (!engage && altLoopConfig()->enabled) {
+                // the host streams engage 0 without a setpoint while it is not flying: the vertical channel must see
+                // it let go too, or the latch of the last disengage refuses the next engage
+                altLoopCoreCommand(alt, false, land, alt->cmdZRef, 0.0f, now);
+            }
         }
         for (int i = 0; i < n; i++) {
             float pos[3];
