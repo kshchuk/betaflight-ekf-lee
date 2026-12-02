@@ -72,6 +72,10 @@
 
 #include "crsf.h"
 
+#ifdef USE_ALT_LOOP
+#include "flight/alt_loop.h"
+#endif
+
 
 #define CRSF_CYCLETIME_US                   100000 // 100ms, 10 Hz
 #define CRSF_DEVICEINFO_VERSION             0x01
@@ -193,6 +197,11 @@ bool handleCrsfMspFrameBuffer(mspResponseFnPtr responseFn)
     while (true) {
         const uint8_t mspFrameLength = mspRxBuffer.bytes[pos];
         if (handleMspFrame(&mspRxBuffer.bytes[CRSF_MSP_LENGTH_OFFSET + pos], mspFrameLength, NULL)) {
+#ifdef USE_ALT_LOOP
+            if (altLoopTakeQuietReply()) {
+                // a quiet MSP2_ALT_LOOP: processed, no reply
+            } else
+#endif
             if (crsfRxIsTelemetryBufEmpty()) {
                 replyPending = sendMspReply(CRSF_FRAME_TX_MSP_FRAME_SIZE, responseFn);
             } else {

@@ -23,7 +23,9 @@
  * accelerometer tap, the throttle override and the host link (MSP2_ALT_LOOP).
  *
  * MSP2_ALT_LOOP (0x4810, host -> FC, replies with the state). Little endian. Request (empty = read the state only):
- *   u8  version (1)         u8  seq (echoed)        u8 flags: bit0 engage, bit1 land      u8 fix count n (0..2)
+ *   u8  version (1)         u8  seq (echoed)        u8 flags: bit0 engage, bit1 land, bit2 quiet (over CRSF: no
+ *                                                   reply, the downlink stays with the IMU telemetry)
+ *   u8 fix count n (0..2)
  *   i16 zRef mm             i16 vzFf mm/s
  *   n x { i16 z mm, u32 captureUs (FC clock, 0 = unknown), u16 ageMs (at sending, used when captureUs is 0),
  *         u16 sigmaMm (0 = alt_loop_fix_sigma) }
@@ -90,3 +92,4 @@ void altLoopAccSample(const float accADC[3], uint16_t acc1G);
 bool altLoopIsActive(void);
 float altLoopGetThrottle(void);
 int altLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst);
+bool altLoopTakeQuietReply(void);   // the last MSP2_ALT_LOOP asked for no reply (MSP over CRSF)

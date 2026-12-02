@@ -76,6 +76,7 @@ static float accLast;
 static float throttleOut;
 static bool active;
 static uint8_t lastSeq;
+static bool quietReply;
 static timeUs_t lastTaskUs;
 
 static void paramsFromConfig(altLoopParams_t *p)
@@ -184,6 +185,13 @@ static uint16_t clampU16(float v)
     return (uint16_t)constrainf(lrintf(v), 0, 65535);
 }
 
+bool altLoopTakeQuietReply(void)
+{
+    const bool q = quietReply;
+    quietReply = false;
+    return q;
+}
+
 int altLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
 {
     if (cmdMSP != MSP2_ALT_LOOP) {
@@ -197,6 +205,7 @@ int altLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
         }
         lastSeq = sbufReadU8(src);
         const uint8_t flags = sbufReadU8(src);
+        quietReply = flags & 0x04;      // over CRSF: no reply (the downlink's slots stay with the IMU telemetry)
         const uint8_t n = sbufReadU8(src);
         const float zRef = (int16_t)sbufReadU16(src) * 0.001f;
         const float vzFf = (int16_t)sbufReadU16(src) * 0.001f;
