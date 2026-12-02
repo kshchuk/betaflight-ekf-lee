@@ -190,6 +190,10 @@ typedef struct altLoopCore_s {
     float accCorr;          // m/s^2 last bias-corrected vertical acceleration
     uint16_t liftoffs, touchdowns;
     bool disarmRequest;     // a failsafe landing ended: the glue disarms
+    // external thrust (the position loop, USE_POS_LOOP): used in FLY while fresh
+    bool extOn;
+    float extThr;
+    uint32_t extUs;
 } altLoopCore_t;
 
 void altLoopParamsDefaults(altLoopParams_t *p);
@@ -208,3 +212,20 @@ void altLoopEstPredict(altLoopEst_t *e, const altLoopParams_t *p, float accUp, f
 float altLoopAccOffset(const altLoopParams_t *p, float throttle);
 float altLoopHoverPredictAcc(const altLoopParams_t *p, float hover, float thrust);
 void altLoopHoverFuse(altLoopHover_t *h, const altLoopParams_t *p, float acc, float thrust, float dt);
+
+/*
+ * Extensions for the on-board position loop (USE_POS_LOOP). Unused, they leave the vertical channel as it is.
+ */
+// External thrust: while on (and set within the last 20 ms), FLY flies this throttle (the position loop's f = F.b3)
+// instead of the climb-rate loop's. Take-off, landing, touchdown, failsafes and hover learning stay here; the climb-rate
+// integrator follows the external thrust so the vertical channel takes over without a step.
+void altLoopCoreSetExternalThrust(altLoopCore_t *c, bool on, float thr, uint32_t nowUs);
+// the hover-thrust model: throttle for a specific force f (m/s^2 along body z), and back
+float altLoopThrustForSpecificForce(const altLoopCore_t *c, float f);
+float altLoopSpecificForceForThrust(const altLoopCore_t *c, float thr);
+// the same estimator on another axis (horizontal x, y): predict with altLoopEstPredict(e, p, acc, 0, dt, nowUs) and
+// p->accThrK = p->accThrKSigma = 0 (no throttle offset)
+void altLoopEstInit(altLoopEst_t *e, const altLoopParams_t *p, float x0);
+// a fix fused at its capture time; sigma <= 0 uses p->fixSigma. Returns true when fused.
+bool altLoopEstFuse(altLoopEst_t *e, const altLoopParams_t *p, float z, uint32_t captureUs, float sigma, uint32_t nowUs);
+void altLoopEstZeroVelocity(altLoopEst_t *e, const altLoopParams_t *p);

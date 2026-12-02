@@ -584,7 +584,17 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         }
         c->zRef = c->cmdZRef;
         const float vzSp = vzForZ(c, c->zRef, c->cmdVzFf);
-        c->thrOut = controlVz(c, vzSp, in->cosTilt, dt);
+        if (c->extOn && (int32_t)(in->nowUs - c->extUs) < 20000) {
+            // the position loop flies the thrust; the climb-rate loop follows it for a bumpless hand-back
+            c->vzSp = vzSp;
+            c->thrOut = clampf(c->extThr, p->thrMin, p->thrMax);
+            if (c->thrOut != c->extThr) {
+                c->flags |= ALT_FLAG_SATURATED;
+            }
+            bumpless(c, c->thrOut, in->cosTilt, vzSp);
+        } else {
+            c->thrOut = controlVz(c, vzSp, in->cosTilt, dt);
+        }
         if (vzSp >= -0.05f) {
             c->contactTime = c->impactTime = 0.0f;
         } else if (touchdown(c, in->cosTilt, nearFloor, dt)) {
@@ -659,4 +669,73 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         c->flags |= ALT_FLAG_EST_INIT;
     }
     return c->thrOut;
+}
+
+/* ------------------------------------------------- position loop extensions */
+
+void altLoopCoreSetExternalThrust(altLoopCore_t *c, bool on, float thr, uint32_t nowUs)
+{
+    c->extOn = on;
+    c->extThr = thr;
+    c->extUs = nowUs;
+}
+
+float altLoopThrustForSpecificForce(const altLoopCore_t *c, float f)
+{
+    return c->hover.thr * powf(maxf(f / G, 0.05f), 1.0f / c->p.thrExpo);
+}
+
+float altLoopSpecificForceForThrust(const altLoopCore_t *c, float thr)
+{
+    return G * powf(maxf(thr, 0.0f) / c->hover.thr, c->p.thrExpo);
+}
+
+void altLoopEstInit(altLoopEst_t *e, const altLoopParams_t *p, float x0)
+{
+    memset(e, 0, sizeof(*e));
+    estReset(e, x0, p);
+}
+
+bool altLoopEstFuse(altLoopEst_t *e, const altLoopParams_t *p, float z, uint32_t captureUs, float sigma, uint32_t nowUs)
+{
+    const float R = sq(sigma > 0.0f ? sigma : p->fixSigma);
+    if (!e->count) {
+        return false;
+    }
+    const int j = estFind(e, captureUs);
+    if (j < 0) {
+        e->rejected++;
+        return false;
+    }
+    e->lastFixDelay = (int32_t)(nowUs - captureUs) * 1e-6f;
+    const float innov = z - e->histZ[j];
+    e->lastInnov = innov;
+    float dx[3] = { innov, 0.0f, 0.0f };
+    if (!e->initialised || e->rejectRun >= REJECT_RUN_RESET) {
+        estCorrect(e, dx, j);
+        e->P[0][0] = R;
+        e->P[0][1] = e->P[1][0] = 0.0f;
+        e->P[0][2] = e->P[2][0] = 0.0f;
+        e->initialised = true;
+        e->rejectRun = 0;
+        e->lastFixUs = nowUs;
+        e->fused++;
+        return true;
+    }
+    if (!estUpdate(e, 0, innov, R, p->fixGate, false, dx)) {
+        e->rejected++;
+        e->rejectRun++;
+        return false;
+    }
+    estCorrect(e, dx, j);
+    estClampBias(e, p);
+    e->rejectRun = 0;
+    e->lastFixUs = nowUs;
+    e->fused++;
+    return true;
+}
+
+void altLoopEstZeroVelocity(altLoopEst_t *e, const altLoopParams_t *p)
+{
+    estZupt(e, p, false);
 }
