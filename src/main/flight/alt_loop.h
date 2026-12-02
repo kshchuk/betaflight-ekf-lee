@@ -38,6 +38,12 @@
  *   u8 lift-offs, u8 touchdowns
  */
 
+/*
+ * Reserved for the next step, the whole geometric (SE(3)) position loop on board: MSP2_POS_LOOP (0x4811) will carry
+ * a full trajectory setpoint (p, v, a, yaw) and time-stamped vision pose fixes. MSP2_ALT_LOOP keeps its version byte
+ * so a v2 of this payload can coexist.
+ */
+
 #pragma once
 
 #include <stdbool.h>
@@ -48,6 +54,7 @@
 #include "pg/pg.h"
 
 #define MSP2_ALT_LOOP           0x4810
+#define MSP2_POS_LOOP           0x4811  // reserved
 #define ALT_LOOP_MSP_VERSION    1
 #define ALT_LOOP_REPLY_SIZE     36
 
