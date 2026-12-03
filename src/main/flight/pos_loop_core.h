@@ -60,6 +60,7 @@ typedef enum {
     POS_MODE_LEVEL,         // engaged, but on the floor, blind or not yet localised: level attitude, no yaw rate
     POS_MODE_TRACK,         // flying the host's setpoint
     POS_MODE_HOLD,          // the host link is lost: hold the last setpoint's position while the vertical channel lands
+    POS_MODE_BRAKE,         // the fixes stopped in flight: stop on the IMU's velocity, then hold the learned trim
 } posLoopMode_e;
 
 // telemetry flags
@@ -99,7 +100,10 @@ typedef struct posLoopParams_s {
     float yawGain;          // per fix
     float yawGate;          // rad
     // failsafe
-    float fixTimeout;       // s without an xy fix: level
+    float fixTimeout;       // s without an xy fix: brake, then level
+    float brakeTime;        // s after fixTimeout over which the brake's velocity term fades out (the trim stays)
+    float brakeVMax;        // m/s: the largest velocity the brake acts on (the blind estimate's is not trusted more)
+    uint8_t settleFixes;    // fused fixes after a reset before the estimate is flown
     float cmdTimeout;       // s
     float stickRelease;     // stick deflection (0..1) that hands roll, pitch and yaw back to the pilot
 } posLoopParams_t;
@@ -135,6 +139,7 @@ typedef struct posLoopCore_s {
     posLoopParams_t p;
     altLoopParams_t estP;           // horizontal estimator, in the vertical channel's format
     altLoopEst_t est[2];            // x, y
+    uint8_t settle[2];              // fixes fused since the axis was last reset
     float yawHist[ALT_LOOP_HIST_LEN];   // Betaflight heading (rad, CCW), alongside est[0]'s history
     float yawOffset;                // vision yaw = Betaflight yaw + offset
     bool yawInit;
