@@ -283,7 +283,7 @@ static void rotate(float R[3][3], const float w[3], float dt)
     }
 }
 
-enum { SC_HOLD, SC_STEP, SC_YAW, SC_VISLOSS, SC_CMDLOSS, SC_STALL, SC_BLIND, SC_REACQ, SC_FAULT };
+enum { SC_HOLD, SC_STEP, SC_YAW, SC_VISLOSS, SC_CMDLOSS, SC_STALL, SC_BLIND, SC_REACQ, SC_FAULT, SC_TAKEOFF };
 
 static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
 {
@@ -291,7 +291,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     unsigned seed = 11 + scenario;
     sim_t s;
     memset(&s, 0, sizeof(s));
-    s.p[2] = 0.5f;
+    s.p[2] = scenario == SC_TAKEOFF ? 0.0f : 0.5f;     // (SC_TAKEOFF: on the floor, throttle stick down, a height at 2 s)
     s.hover = plant.hover;
     s.drag = 0.5f;
     s.yawOff = 0.6f;
@@ -358,9 +358,9 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     float holdX = 0, holdY = 0;
     posLoopSetpoint_t sp;
     memset(&sp, 0, sizeof(sp));
-    sp.p[2] = 0.5f;
+    sp.p[2] = scenario == SC_TAKEOFF ? 0.0f : 0.5f;
     bool engaged = false;
-    const float T = scenario == SC_YAW ? 20.0f : (scenario == SC_HOLD ? plant.T : (scenario == SC_FAULT ? 25.0f : 16.0f));
+    const float T = scenario == SC_YAW ? 20.0f : (scenario == SC_HOLD ? plant.T : (scenario == SC_FAULT ? 25.0f : (scenario == SC_TAKEOFF ? 12.0f : 16.0f)));
     float f0[3] = { 0 };
     bool f0Set = false;
     int fixN = 0;
@@ -389,6 +389,9 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         }
         if (scenario == SC_STEP && t > 6.0f) {
             sp.p[0] = 0.5f;
+        }
+        if (scenario == SC_TAKEOFF && t > 2.0f) {
+            sp.p[2] = 0.5f;
         }
         if (scenario == SC_FAULT && simFault.kind == F_HIGH && t >= simFault.t0) {
             sp.p[2] = simFault.amp;     // a host asking for more than the room has (no fence set)
@@ -505,7 +508,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         const float sfUp = s.p[2] <= 0.0f && sfW[2] < 9.80665f ? 9.80665f : sfW[2];
         const float accUp = sfUp - 9.80665f - accLow + plant.accNoise * nrand(&seed);
         const altLoopInput_t ain = { .dt = dt, .nowUs = now, .accUp = accUp, .cosTilt = s.R[2][2],
-                                     .throttleRx = s.hover, .rpm = 0, .armed = true, .modeOk = true,
+                                     .throttleRx = scenario == SC_TAKEOFF ? 0.0f : s.hover, .rpm = 0, .armed = true, .modeOk = true,
                                      .rxFailsafe = false };
         const float thrCmd = altLoopCoreUpdate(&alt, &ain);
         // ---- attitude loop (Betaflight): rate setpoints, or ANGLE P 5 /s on the Euler angles, first-order rate loop
@@ -573,7 +576,21 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
             log->zTrueMin = fminf(log->zTrueMin, s.p[2]);
             log->xyAway = fmaxf(log->xyAway, sqrtf((vx - sp.p[0]) * (vx - sp.p[0]) + (vy - sp.p[1]) * (vy - sp.p[1])));
         }
-        if (t > 4.0f && t < (scenario == SC_STALL ? 14.0f : (scenario == SC_HOLD ? T : 10.0f)) && scenario != SC_STEP) {
+        if (scenario == SC_TAKEOFF) {
+            // maxE: s until the true height first passes 0.45 m; zTrueMax: the highest it gets; xyAway: the farthest
+            // from the setpoint; zTrueMin (after the climb, t > 7 s): the lowest height; sumE2[2]: its error there
+            if (log->maxE == 0.0f && s.p[2] > 0.45f) {
+                log->maxE = t - 2.0f;
+            }
+            log->zTrueMax = fmaxf(log->zTrueMax, s.p[2]);
+            log->xyAway = fmaxf(log->xyAway, sqrtf((vx - sp.p[0]) * (vx - sp.p[0]) + (vy - sp.p[1]) * (vy - sp.p[1])));
+            if (t > 7.0f) {
+                log->zTrueMin = log->n ? fminf(log->zTrueMin, s.p[2]) : s.p[2];
+                log->sumE2[2] += (s.p[2] - sp.p[2]) * (s.p[2] - sp.p[2]);
+                log->n++;
+            }
+        }
+        if (t > 4.0f && t < (scenario == SC_STALL ? 14.0f : (scenario == SC_HOLD ? T : 10.0f)) && scenario != SC_STEP && scenario != SC_TAKEOFF) {
             const float e[3] = { vx - sp.p[0], vy - sp.p[1], s.p[2] - sp.p[2] };
             for (int i = 0; i < 3; i++) {
                 log->sumE2[i] += e[i] * e[i];
@@ -809,6 +826,23 @@ static void testBadFixes(void)
     plant = PLANT_IDEAL;
 }
 
+#ifdef TEST_EKF
+// take-off from the floor to 0.5 m: lift-off, the climb, the settle (the real airframe)
+static void testTakeoff(void)
+{
+    plant = PLANT_REAL;
+    simLog_t L;
+    simRun(POS_ATT_RATE, SC_TAKEOFF, &L, false);
+    const float rz = L.n ? sqrtf(L.sumE2[2] / L.n) : 9.0f;
+    printf("take-off to 0.5 m (real airframe): 0.45 m after %.2f s, highest %.3f m, farthest from the setpoint xy %.3f m, "
+           "rms z error after 7 s %.4f m, alt state %d failsafe 0x%02x guard %d\n", L.maxE, L.zTrueMax, L.xyAway, rz,
+           L.altState, L.altFs, L.guard);
+    CHECK(L.maxE > 0.0f && L.maxE < 8.0f && L.zTrueMax < 0.75f && L.xyAway < 0.15f && rz < 0.04f && L.altFs == 0 &&
+          L.altState == ALT_STATE_FLY, "take-off: climbs to 0.5 m, no overshoot, no guard");
+    plant = PLANT_IDEAL;
+}
+#endif
+
 static void holdSummary(const char *name, posLoopAtt_e att)
 {
     simLog_t L;
@@ -945,21 +979,15 @@ static void testEkfLink(void)
         posEkfLinkStep(&L, &in);
     }
     const float pos[3] = { 0.3f, -0.2f, 0.5f };
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < 24; k++) {
         posEkfLinkIn_t in = { .dt = 0.004f, .nowUs = now += 4000, .armed = true };
         in.dVel[2] = 9.80665f * in.dt;
         posEkfLinkStep(&L, &in);
-        if (k % 2 == 0) {
+        if (k % 8 == 0) {
             posLoopCoreFix(&pc, &alt, pos, true, 0.4f, now - 8000, 0.0f, now);
-            CHECK(L.qn == 1 && (k > 0 || !L.ekf.xy.initialised), "a fix is queued, not fused, where it arrives");
+            CHECK(posEkfFixPending(&L.ekf) == 1 && (k > 0 || !L.ekf.xy.initialised),
+                  "a fix is queued, not fused, where it arrives");
         }
-    }
-    {
-        posEkfLinkIn_t in = { .dt = 0.004f, .nowUs = now += 4000, .armed = true };
-        in.dVel[2] = 9.80665f * in.dt;
-        posLoopCoreFix(&pc, &alt, pos, true, 0.4f, now - 8000, 0.0f, now);
-        posEkfLinkStep(&L, &in);
-        CHECK(L.qn == 0, "the next EKF step fuses it");
     }
     CHECK(L.ekf.xy.initialised && L.ekf.z.initialised && alt.est.initialised && pc.est[0].initialised,
           "the first fix initialises both channels and the mirrors");
@@ -995,7 +1023,7 @@ static void testEkfLink(void)
     const uint16_t zf0 = L.ekf.z.fused, xf0 = L.ekf.xy.fused;
     const float under[3] = { 0.3f, -0.2f, -0.5f };
     posLoopCoreFix(&pc, &alt, under, false, 0.0f, now - 8000, 0.0f, now);
-    {
+    for (int k = 0; k < 12; k++) {      // (the EKF works through the queued fix over a few steps)
         posEkfLinkIn_t in2 = { .dt = 0.004f, .nowUs = now += 4000, .armed = true };
         in2.dVel[2] = 9.80665f * in2.dt;
         posEkfLinkStep(&L, &in2);
@@ -1137,6 +1165,9 @@ int main(int argc, char **argv)
         if (getenv("POS_REAL")) {
             plant = PLANT_REAL;
         }
+        if (getenv("POS_STAMP")) {
+            plant.stampErr = (float)atof(getenv("POS_STAMP"));
+        }
         simRun((posLoopAtt_e)atoi(argv[2]), argc > 3 ? atoi(argv[3]) : SC_HOLD, &L, true);
         return 0;
     }
@@ -1155,7 +1186,10 @@ int main(int argc, char **argv)
     testRealAirframe();
     testBadFixes();
 #ifdef TEST_EKF
+    testTakeoff();
     ekfMode = false;
+    printf("take-off with the KF: ");
+    testTakeoff();
     testEkfCompare();
 #endif
     printf("%d/%d checks passed\n", checks - failures, checks);
