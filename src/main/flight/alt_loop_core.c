@@ -506,6 +506,7 @@ static void disengage(altLoopCore_t *c)
 {
     setState(c, ALT_STATE_OFF);
     c->failsafe = 0;
+    c->guard = ALT_GUARD_NONE;
     c->engageLatch = true;
     c->integ = 0.0f;
 }
