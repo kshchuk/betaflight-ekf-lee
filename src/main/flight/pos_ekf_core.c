@@ -716,6 +716,7 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->dragRateMax = 3.0f;
     p->dragOn = true;
     p->zuptSigma = 0.02f;
+    p->zuptGate = 3.0f;
     p->zuptDecim = 5;
     p->gyroZeroSigma = 0.01f;
     p->levelSigma = 0.02f;
@@ -1027,13 +1028,16 @@ static void groundItem(posEkf_t *e)
     e->gndNext = (uint8_t)((idx + 1) & 7);
     hRow_t H;
     H.n = 0;
-    float y, R;
+    float y, R, gate2 = 0.0f;
     uint16_t freeze = 0;
     if (idx < 3) {
         hAdd(&H, IV + idx, 1.0f);
         y = -e->vel[idx];
         R = sq(prm->zuptSigma);
         freeze = e->gndKeepBias ? KEEP_BIAS_FREEZE : 0;
+        if (idx == 2) {
+            gate2 = sq(prm->zuptGate);      // (0 = no gate)
+        }
     } else if (idx < 6) {
         hAdd(&H, IBG + idx - 3, 1.0f);
         y = e->gndWm[idx - 3] - e->bg[idx - 3];
@@ -1048,7 +1052,7 @@ static void groundItem(posEkf_t *e)
     }
     float dx[POS_EKF_N];
     zeroN(dx);
-    if (scalarFuse(e, &H, y, R, 0.0f, freeze, dx, NULL)) {
+    if (scalarFuse(e, &H, y, R, gate2, freeze, dx, NULL)) {
         applyCorrection(e, dx);
         covClamp(e);
     }
@@ -1062,6 +1066,14 @@ static void windowAccum(posEkf_t *e, const posEkfInput_t *in)
     if (mode != e->accMode) {
         e->accMode = mode;
         e->accCount = 0;
+        // an update armed by the other mode's last window is stale (the work items wait their turn behind the fix
+        // stages): a zero-velocity update after the lift-off would take the climb back out
+        if (mode != 1) {
+            e->gndPend = false;
+        }
+        if (mode != 2) {
+            e->dragPend = false;
+        }
     }
     if (mode == 0) {
         return;
@@ -1836,12 +1848,23 @@ void posEkfSetVertical(posEkf_t *e, float dz, float dvz, float dbUp)
 
 // variance floors: varV[i] for the world velocity error of axis i, varBaWorld[i] for the accelerometer bias error seen
 // along world axis i, (R ba)_i (0 = leave). Only ever raises, along the one direction, so P stays positive
-// semi-definite.
-void posEkfInflate(posEkf_t *e, const float varV[3], const float varBaWorld[3])
+// semi-definite. delay > 0: a velocity that is unknown now was unknown for the last `delay` seconds too (the age of the
+// fixes that are about to arrive): the raise d of a velocity variance comes with the position error that velocity error
+// has built over the delay, d delay^2 in the position variance and d delay between the two, the rank one d [delay 1]'
+// [delay 1]. Without it a delayed fix of a position that the climb has moved is taken for a slower climb (its Jacobian
+// h = [1, -delay] on (dp, dv) sees a large dv variance beside a position that is "certain" and reads the innovation
+// as dv = -delay P_vv / S innovation), the opposite of what happened.
+void posEkfInflate(posEkf_t *e, const float varV[3], const float varBaWorld[3], float delay)
 {
     for (int i = 0; i < 3; i++) {
         if (varV[i] > e->P[3 + i][3 + i]) {
+            const float d = varV[i] - e->P[3 + i][3 + i];
             e->P[3 + i][3 + i] = varV[i];
+            if (delay > 0.0f) {
+                e->P[i][i] += d * delay * delay;
+                e->P[i][3 + i] += d * delay;
+                e->P[3 + i][i] += d * delay;
+            }
         }
     }
     for (int i = 0; i < 3; i++) {

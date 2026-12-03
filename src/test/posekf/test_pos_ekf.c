@@ -1889,6 +1889,88 @@ static void testZuptKeepBias(void)
     CHECK(vOn < 0.6 && vOn > 0.0, "zuptKeepBias: v_z %g (still pulled towards zero)", vOn);
 }
 
+/* ---------------------------------------------------------------- a lift-off under the ground updates (HIL 20261203 take-off) */
+
+// armed on the floor (onGround), the quad rises at a_z = aUp from t = 1 s: the climb rate after 0.5 s (the truth: 0.5 aUp)
+static double liftoffVz(float gate, double aUp, double accNoise, uint64_t seed)
+{
+    posEkfParams_t prm;
+    posEkfParamsDefaults(&prm);
+    prm.zuptGate = gate;
+    hov_t h;
+    hovInit(&h, &prm);
+    h.e.tiltInit = true;
+    h.e.pos[2] = 0.0f;
+    h.in.onGround = true;
+    h.in.throttle = 0.35f;
+    rng_t r = rngSeed(seed);
+    for (int k = 0; k < 375; k++) {
+        const double a = k < 250 ? 0.0 : aUp;
+        h.in.dVel[2] = (float)((G0 + a + accNoise * nrand(&r)) * 0.004);
+        hovSteps(&h, 1);
+    }
+    return h.e.vel[2];
+}
+
+// a delayed height fix 5 cm above the estimate after the velocity variance was opened (the loops' lift-off: P_vv 0.3^2): the
+// climb rate it moves, with the delay's covariance (posEkfInflate's delay) and without
+static double inflatedFixDv(float delay)
+{
+    posEkfParams_t prm;
+    posEkfParamsDefaults(&prm);
+    hov_t h;
+    hovInit(&h, &prm);
+    h.e.tiltInit = true;
+    hovSettle(&h, 20);
+    hovSteps(&h, 100);
+    const float varV[3] = { 0.0f, 0.0f, 0.09f }, varB[3] = { 0.0f, 0.0f, 0.0f };
+    posEkfInflate(&h.e, varV, varB, delay);
+    const float v0 = h.e.vel[2];
+    const float p[3] = { 0.0f, 0.0f, h.e.pos[2] + 0.05f };
+    fixSync(&h.e, &h.in, &h.us, p, POS_EKF_FIX_Z, false, 0, 170000, 0.0f);
+    return h.e.vel[2] - v0;
+}
+
+static void testLiftoff(void)
+{
+    // (1) the vertical zero-velocity update lets a real lift-off through: 3 m/s^2 for 0.5 s is 1.5 m/s
+    const double vGate = liftoffVz(3.0f, 3.0, 0.2, 1), vNone = liftoffVz(0.0f, 3.0, 0.2, 1);
+    printf("lift-off under the zero-velocity update (3 m/s^2 for 0.5 s, truth 1.5 m/s): v_z %.2f gated, %.2f without the gate\n", vGate, vNone);
+    CHECK(vGate > 1.0, "gated update: v_z %g after the lift-off (truth 1.5)", vGate);
+    CHECK(vNone < 0.5, "without the gate the zero-velocity update holds v_z at %g (the test would prove nothing)", vNone);
+    // (2) ... and still holds a quad that is not rising: a 0.3 m/s^2 error and noise on the floor stay at ~0
+    double worst = 0.0;
+    for (int k = 0; k < 4; k++) {
+        worst = fmax(worst, fabs(liftoffVz(3.0f, 0.3, 0.3, 10 + k)));
+    }
+    printf("   on the floor with a 0.3 m/s^2 accelerometer error and noise: |v_z| after 1.5 s at most %.3f\n", worst);
+    CHECK(worst < 0.08, "the gated update still holds a quad at rest: |v_z| %g", worst);
+    // (3) an update armed by the ground window and still waiting when the mode changes is dropped (it would take the climb out)
+    posEkfParams_t prm;
+    posEkfParamsDefaults(&prm);
+    hov_t h;
+    hovInit(&h, &prm);
+    h.e.tiltInit = true;
+    h.in.onGround = true;
+    hovSteps(&h, 50);
+    h.e.gndPend = true;                 // armed by the last window, behind other work
+    h.e.gndNext = 2;                    // the vertical one
+    h.e.gndFm[0] = h.e.gndFm[1] = 0.0f;
+    h.e.gndFm[2] = (float)G0;
+    h.e.vel[2] = 0.6f;
+    h.e.P[5][5] = 0.09f;
+    h.in.onGround = false;
+    h.in.airborne = true;
+    hovSteps(&h, 1);
+    printf("   a pending ground update after the lift-off: v_z %.3f (0.6 before), still pending %d\n", h.e.vel[2], h.e.gndPend);
+    CHECK(!h.e.gndPend && h.e.vel[2] > 0.55, "stale ground update executed after the mode change: v_z %g pending %d", h.e.vel[2], h.e.gndPend);
+    // (4) the velocity variance opened at the lift-off comes with the position it has built over the fixes' delay
+    const double dvPlain = inflatedFixDv(0.0f), dvDelay = inflatedFixDv(0.17f);
+    printf("   a 5 cm fix, 0.17 s old, after P_vv is opened to 0.3^2: dv_z %.3f without the delay's covariance, %.3f with it\n", dvPlain, dvDelay);
+    CHECK(dvPlain < -0.1, "without the delay the fix moves v_z by %g (the test would prove nothing)", dvPlain);
+    CHECK(dvDelay > -0.03, "with the delay the fix moves v_z by %g (a climb that has happened is not read as a slower one)", dvDelay);
+}
+
 /* ---------------------------------------------------------------- tilt anchor to Betaflight's attitude */
 
 static void upOf(const mat3 R, float up[3]) { for (int i = 0; i < 3; i++) up[i] = (float)R[2][i]; }
@@ -2117,6 +2199,7 @@ int main(void)
     testGround();
     testDragGlitch();
     testZuptKeepBias();
+    testLiftoff();
     testTiltAnchor();
     testLockout();
     testSlowTask();

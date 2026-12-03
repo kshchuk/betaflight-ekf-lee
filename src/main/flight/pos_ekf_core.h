@@ -72,6 +72,12 @@
  *     tiltResetMax (15 deg). A divergence guard, not a tilt source.
  *   - separate gates: fixGate (xy, 2 dof) and fixGateZ; in strict mode z (and xy during a refused run) never fuses a fix
  *     more than refusedGateMaxXy (z: refusedGateMaxZ) away, whatever the sigma gate says: a consistent but wrong vision stays refused.
+ *   - lift-off under the ground updates (HIL 20261203 take-off, true hover below the guess): the vertical zero-velocity update
+ *     is refused beyond zuptGate sigmas of its own innovation (a quad that leaves the floor is not at rest, and the update
+ *     held v_z at ~0.2 m/s of a 1.2 m/s climb); an update armed by one mode's window and still waiting behind fix stages when
+ *     the mode changes is dropped (a ground one after the lift-off took 0.58 m/s and 0.12 m out of the corrected state in one
+ *     step); posEkfInflate(delay) adds to a velocity variance the owner opens the position error it has built over the fixes'
+ *     age (d delay^2, covariance d delay), else the delayed fix's Jacobian h = [1, -delay] reads the climb as a slower one.
  *   - impact detector (impactAcc): after an impact the xy (and z) velocity and xy position variances are opened, the strict
  *     budget clock restarts and, for 0.5 s, the xy gate has no strict cap, no step check and no dp clamp (z keeps its cap).
  *   - the corrections injected by the decimated updates and by the fix stages are carried into the stored past
@@ -144,6 +150,8 @@ typedef struct posEkfParams_s {
     float dragRateMax;          // rad/s: no drag update while turning faster
     bool dragOn;
     float zuptSigma;            // m/s
+    float zuptGate;             // sigmas: the vertical zero-velocity update is refused beyond it (a quad that leaves the floor is no
+                                // longer at rest: the update must not hold the climb back); 0 = always
     uint8_t zuptDecim;
     float gyroZeroSigma;        // rad/s
     float levelSigma;           // rad
@@ -289,3 +297,8 @@ void posEkfRotation(const posEkf_t *e, float R[3][3]);          // body -> W
 float posEkfBiasUp(const posEkf_t *e);                          // (R ba)_z: the vertical KF's "bias" equivalent
 void posEkfResetXY(posEkf_t *e, const float pxy[2]);            // owner-side resets (e.g. a new origin)
 void posEkfZeroHorizontalVelocity(posEkf_t *e);                 // brake / re-entry semantics
+// owner-side write-backs (the section at the end of pos_ekf_core.c): the present state moves by dz, dvz (and the up-bias
+// (R ba)_z by dbUp); variance floors for the world velocity error and for the bias error seen along each world axis, with the
+// position error that velocity error has built over `delay` seconds (the age of the fixes about to arrive; 0 = none)
+void posEkfSetVertical(posEkf_t *e, float dz, float dvz, float dbUp);
+void posEkfInflate(posEkf_t *e, const float varV[3], const float varBaWorld[3], float delay);
