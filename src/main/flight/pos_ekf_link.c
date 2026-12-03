@@ -203,36 +203,18 @@ static void syncWrites(posEkfLink_t *l)
 
 /* ------------------------------------------------------------------- fixes */
 
-static void enqueue(posEkfLink_t *l, const float pos[3], uint8_t mask, bool hasYaw, float yaw, uint32_t captureUs,
-                    float sigma)
-{
-    if (l->qn >= sizeof(l->q) / sizeof(l->q[0])) {
-        memmove(&l->q[0], &l->q[1], sizeof(l->q[0]) * (l->qn - 1));
-        l->qn--;
-        l->qDropped++;
-    }
-    posEkfLinkFix_t *f = &l->q[l->qn++];
-    memcpy(f->pos, pos, sizeof(f->pos));
-    f->mask = mask;
-    f->hasYaw = hasYaw;
-    f->yaw = yaw;
-    f->sigma = sigma;
-    f->captureUs = captureUs;
-}
-
 // the vertical pre-checks ran in altLoopCoreFix: from posLoopCoreFix only note that z may go along; a height-only
-// fix (MSP2_ALT_LOOP) is queued as it is
+// fix (MSP2_ALT_LOOP) goes into the EKF's queue as it is (its result arrives within a few steps)
 static bool zFix(void *ctx, float zMeas, uint32_t captureUs, float sigma, uint32_t nowUs)
 {
     posEkfLink_t *l = ctx;
-    (void)nowUs;
     if (l->batch) {
         l->zPass = true;
         return false;
     }
     syncWrites(l);
     const float p[3] = { 0.0f, 0.0f, zMeas };
-    enqueue(l, p, POS_EKF_FIX_Z, false, 0.0f, captureUs, sigma);
+    posEkfFixMask(&l->ekf, p, POS_EKF_FIX_Z, false, 0.0f, captureUs, sigma, nowUs);
     return false;
 }
 
@@ -240,7 +222,13 @@ static void posFix(void *ctx, altLoopCore_t *alt, const float pos[3], bool hasYa
                    float sigma, uint32_t nowUs)
 {
     posEkfLink_t *l = ctx;
+    posLoopCore_t *pc = l->pos;
     syncWrites(l);
+    // the settle counts restart after a gap, as posLoopCoreFix does (the EKF restarts the velocity itself)
+    const int32_t gapUs = (int32_t)(pc->p.fixTimeout * 1e6f);
+    if (l->ekf.xy.initialised && (int32_t)(nowUs - l->ekf.xy.lastRxUs) > gapUs) {
+        pc->settle[0] = pc->settle[1] = 0;
+    }
     bool zOk = false;
     if (alt) {
         l->batch = true;
@@ -250,36 +238,8 @@ static void posFix(void *ctx, altLoopCore_t *alt, const float pos[3], bool hasYa
         zOk = l->zPass;
         absorbRefusals(l);
     }
-    enqueue(l, pos, (uint8_t)(POS_EKF_FIX_XY | (zOk ? POS_EKF_FIX_Z : 0)), hasYaw, yaw, captureUs, sigma);
-}
-
-// the queued fixes, at the EKF's present time
-static void drainFixes(posEkfLink_t *l, uint32_t nowUs)
-{
-    posLoopCore_t *pc = l->pos;
-    for (int i = 0; i < l->qn; i++) {
-        posEkfLinkFix_t *f = &l->q[i];
-        if (pc && (f->mask & POS_EKF_FIX_XY)) {
-            // the settle counts restart after a gap, as posLoopCoreFix does (the EKF restarts the velocity itself)
-            const int32_t gapUs = (int32_t)(pc->p.fixTimeout * 1e6f);
-            if (l->ekf.xy.initialised && (int32_t)(nowUs - l->ekf.xy.lastRxUs) > gapUs) {
-                pc->settle[0] = pc->settle[1] = 0;
-            }
-        }
-        const uint8_t r = posEkfFixMask(&l->ekf, f->pos, f->mask, f->hasYaw, f->yaw, f->captureUs, f->sigma, nowUs);
-        if (pc && (r & POS_EKF_FIX_XY)) {
-            for (int a = 0; a < 2; a++) {
-                if (pc->settle[a] < UINT8_MAX) {
-                    pc->settle[a]++;
-                }
-            }
-        }
-    }
-    l->qn = 0;
-    if (l->ekf.z.fused != l->zFusedSeen) {
-        l->zFusedSeen = l->ekf.z.fused;
-        l->zExtraRun = 0;       // a fused fix ends the run of refused ones
-    }
+    posEkfFixMask(&l->ekf, pos, (uint8_t)(POS_EKF_FIX_XY | (zOk ? POS_EKF_FIX_Z : 0)), hasYaw, yaw, captureUs, sigma,
+                  nowUs);
 }
 
 /* -------------------------------------------------------------------- step */
@@ -309,6 +269,9 @@ void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *in, posEkfInpu
                          (pc->settle[0] >= pc->p.settleFixes && pc->settle[1] >= pc->p.settleFixes);
     u->strictZ = a->est.strict;
     u->strict = a->est.strict && settled && !u->onGround;
+    // taking off near hover thrust the quad may already rise before the loop has seen it: the zero-velocity update must
+    // not turn that climb into bias (the vertical filter's estZupt freezeBias)
+    u->zuptKeepBias = a->state == ALT_STATE_TAKEOFF && a->thrOut > a->p.zuptBiasFrac * a->hover.thr;
 }
 
 void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in)
@@ -318,7 +281,21 @@ void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in)
     posEkfLinkInput(l, in, &u);
     posEkfPredict(&l->ekf, &u);
     l->lastStepUs = in->nowUs;
-    drainFixes(l, in->nowUs);
+    if (l->ekf.fixSeq != l->fixSeqSeen) {
+        // a fix completed (at most one per step): its xy part settles the horizontal estimate
+        l->fixSeqSeen = l->ekf.fixSeq;
+        if (l->pos && (l->ekf.lastFixFlags & POS_EKF_FIX_XY)) {
+            for (int a = 0; a < 2; a++) {
+                if (l->pos->settle[a] < UINT8_MAX) {
+                    l->pos->settle[a]++;
+                }
+            }
+        }
+    }
+    if (l->ekf.z.fused != l->zFusedSeen) {
+        l->zFusedSeen = l->ekf.z.fused;
+        l->zExtraRun = 0;       // a fused fix ends the run of refused ones
+    }
     mirror(l);
 }
 
