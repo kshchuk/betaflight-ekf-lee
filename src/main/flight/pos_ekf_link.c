@@ -43,7 +43,7 @@ void posEkfFromBetaflight(const float gyroDps[3], const float accMs2[3], float w
     }
 }
 
-float posEkfTiltDiff(const posEkf_t *e, const float rMat[3][3])
+float posEkfTiltDiff(const posEkf_t *e, float rMat[3][3])
 {
     float R[3][3];
     posEkfRotation(e, R);

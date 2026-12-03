@@ -96,4 +96,4 @@ void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *in, posEkfInpu
 // Betaflight sensor axes to body FLU: gyro deg/s -> rad/s, accelerometer m/s^2 (either may be NULL)
 void posEkfFromBetaflight(const float gyroDps[3], const float accMs2[3], float w[3], float f[3]);
 // angle between the EKF's up vector in the body and Betaflight's rMat (rad): tilt difference
-float posEkfTiltDiff(const posEkf_t *e, const float rMat[3][3]);
+float posEkfTiltDiff(const posEkf_t *e, float rMat[3][3]);
