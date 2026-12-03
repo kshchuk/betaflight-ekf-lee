@@ -62,7 +62,7 @@
  *     updates, x and y as one 2x2 update). With the optimal gain the Joseph form is P - K h', which is what is computed;
  *     the full form is used for the consider updates.
  *   - strict fix policy v2 (replay-tuned): gate variance floored at gateVarMin and capped by the error budget, which keeps
- *     growing at half rate during a refused run (up to refusedGateMax); a step check against the previous fix's
+ *     growing at half rate during a refused run (up to refusedGateMaxXy / Z); a step check against the previous fix's
  *     innovation (stepK, fixVelTol); accepted fixes clamped in p, v and ba (dpFixMax, dvFixMax, dbFixMax); a run of
  *     8+ refusals re-anchors only if its innovations are a line (rms <= reanchorResid, slope <= reanchorVelMax) with
  *     |offset| <= reanchorMax, or <= reanchorMaxLong after reanchorLongS; the re-anchor shifts p by the offset and v by
@@ -71,7 +71,7 @@
  *     update on dth_x, dth_y with sigma tiltRefSigma (5 deg), and a hard reset of the tilt (heading kept) beyond
  *     tiltResetMax (15 deg). A divergence guard, not a tilt source.
  *   - separate gates: fixGate (xy, 2 dof) and fixGateZ; in strict mode z (and xy during a refused run) never fuses a fix
- *     more than refusedGateMax away, whatever the sigma gate says: a consistent but wrong vision stays refused.
+ *     more than refusedGateMaxXy (z: refusedGateMaxZ) away, whatever the sigma gate says: a consistent but wrong vision stays refused.
  *   - the corrections injected by the decimated updates and by the fix stages are carried into the stored past
  *     (lazily: a quadratic in the entry's age, flushed every POS_EKF_HIST_FLUSH entries).
  */
@@ -121,7 +121,8 @@ typedef struct posEkfParams_s {
     float reanchorMax;          // m: strict re-anchor: |a| of the run's line fit up to this ...
     float reanchorSpread;       // m: (unused since the line-fit rule)
     float gateVarMin;           // m^2: strict gate floor on the position variance before R
-    float refusedGateMax;       // m: strict, during a refused run the gate budget grows (half rate) up to this
+    float refusedGateMaxXy;     // m: strict, a fix farther than this is refused (xy: during a refused run); the gate budget
+    float refusedGateMaxZ;      // m: grows (half rate) in a refused run only up to it (z: always capped)
     float stepK, fixVelTol;     // strict step check: |y - y_prev| <= stepK sqrt(2) sigma + fixVelTol dt (dt < 0.2 s)
     float dpFixMax;             // m: strict, |dp| one fix may apply per axis (0: no clamp)
     float reanchorResid;        // m: rms of the run about its line, per axis
