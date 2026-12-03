@@ -104,7 +104,7 @@ typedef struct posEkfScaled_s {
 } posEkfScaled_t;
 
 #define POS_EKF_SCALED_DEFAULTS { \
-    .accNoise = 10, .gyroNoise = 50, .accBiasNoise = 30, .gyroBiasNoise = 200, .accBiasMax = 100, .gyroBiasMax = 100, \
+    .accNoise = 10, .gyroNoise = 50, .accBiasNoise = 30, .gyroBiasNoise = 200, .accBiasMax = 50, .gyroBiasMax = 100, \
     .accThrK = 470, .accThrKnee = 290, .accThrKSigma = 150, .fixSigmaMm = 15, .fixGate = 5, .fixGateZ = 10, \
     .yawSigma = 50, .yawGate = 30, .gateVelXy = 8, .gateVelZ = 5, .gateAcc = 30, .dvFixMax = 10, .dbFixMax = 20, \
     .reanchorMaxMm = 150, .refusedGateXyMm = 350, .refusedGateZMm = 250, .dragKx = 750, .dragKy = 750, \
