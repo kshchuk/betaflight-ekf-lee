@@ -331,10 +331,10 @@ static inline float hDot(const hRow_t *H, const float *x)
 }
 
 // h = P H^T
-static inline void pHt(const float P[POS_EKF_N][POS_EKF_N], const hRow_t *H, float h[POS_EKF_N])
+static inline void pHt(const float *P, const hRow_t *H, float h[POS_EKF_N])
 {
     for (int r = 0; r < POS_EKF_N; r++) {
-        h[r] = hDot(H, P[r]);
+        h[r] = hDot(H, P + r * POS_EKF_N);
     }
 }
 
@@ -347,7 +347,7 @@ static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float ga
                        float dx[POS_EKF_N], float *nis)
 {
     float h[POS_EKF_N], K[POS_EKF_N];
-    pHt(e->P, H, h);
+    pHt(&e->P[0][0], H, h);
     const float S = hDot(H, h) + Rm;
     const float inn = y - hDot(H, dx);
     if (nis) {
@@ -936,7 +936,7 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
     float rows[2][POS_EKF_N];
     for (int i = 0; i < n; i++) {
         buildHpos(e, ax[i], D, &Hr[i]);
-        pHt(e->P, &Hr[i], rows[i]);
+        pHt(&e->P[0][0], &Hr[i], rows[i]);
     }
     for (int i = 0; i < n; i++) {
         for (int j = 0; j < n; j++) {
