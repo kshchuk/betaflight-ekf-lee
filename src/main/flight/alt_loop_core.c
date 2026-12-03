@@ -39,7 +39,6 @@
 #define REJECT_RUN_RESET        8           // consecutive gated fixes that reset the height to the fix
 #define IMPACT_WINDOW_S         0.25f
 #define IMPACT_STILL_S          0.08f
-#define DV_LEAK_TAU             2.0f        // s: memory of the fixes' climb-rate corrections (ALT_GUARD_DISAGREE)
 #define SUPPORT_TRIP_S          1.0f        // s held up by the floor in flight before the guard trips
 
 static float sq(float x) { return x * x; }
@@ -110,6 +109,10 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->guardVz = 1.0f;              // the take-off's climb is 0.6 m/s at most
     p->guardDv = 0.45f;
     p->guardTau = 2.0f;
+    p->dvTau = 2.0f;
+    p->biasTau = 2.0f;
+    p->guardCmdTau = 1.0f;
+    p->guardDvAcc = 0.0f;
     p->guardThrAcc = 1.0f;
     p->guardLowDz = 0.15f;
     p->guardTime = 0.5f;
@@ -569,7 +572,7 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
     // of the last second (low-pass, held at a limit or after the trip): what the fixes did to it shows in dvLeak, and
     // the blind landing after a trip starts from it
     if (!(c->failsafe & ALT_FS_GUARD) && fabsf(e->x[2]) < 0.95f * p->biasMax) {
-        c->biasSlow += (e->x[2] - c->biasSlow) * dt / (DV_LEAK_TAU + dt);
+        c->biasSlow += (e->x[2] - c->biasSlow) * dt / (p->biasTau + dt);
     }
     c->airTime = air ? c->airTime + dt : 0.0f;
     if (c->state == ALT_STATE_TAKEOFF) {
@@ -581,7 +584,7 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
         c->vzImu += (a - c->vzImu / p->guardTau) * dt;
         // what the fixes did to the climb rate, directly and through the bias (against its last second's value),
         // against the accelerometer
-        c->dvLeak += (a + e->x[2] - c->biasSlow) * dt - (e->x[1] - c->vzEstPrev) - c->dvLeak * dt / DV_LEAK_TAU;
+        c->dvLeak += (a + e->x[2] - c->biasSlow) * dt - (e->x[1] - c->vzEstPrev) - c->dvLeak * dt / p->dvTau;
         if (c->airTime < 1.5f) {
             c->dvLeak = 0.0f;       // the lift-off's corrections: the estimate converges on the fixes
             c->biasSlow = e->x[2];
@@ -599,18 +602,25 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
     // half hover, the estimate at 0.33 m on the fixes of a height that read the wrong way, and the hover learnt there)
     const float pred = altLoopHoverPredictAcc(p, c->hover.thr, c->thrLag * maxf(in->cosTilt, 0.7f));
     c->supportTime = air && pred < -2.5f && c->accFloorLpf - pred > -0.5f * pred ? c->supportTime + dt : 0.0f;
+    // what the thrust asks of the climb (PUSH: now; the disagreement's vote: its last guardCmdTau)
+    const float aCmd = accForThrust(c, c->thrOut, in->cosTilt);
+    c->accCmdLpf = air ? c->accCmdLpf + (aCmd - c->accCmdLpf) * dt / (p->guardCmdTau + dt) : 0.0f;
     if (!air || (c->failsafe & ALT_FS_GUARD) || c->airTime < 0.5f) {
         c->pushTime = 0.0f;
         return;
     }
     // climb thrust while the estimate says it is too low (landing: any): 20261203_030646 at 29.2 s flew hover x 1.41
     // for 0.8 s on an estimate under the floor
-    const float aCmd = accForThrust(c, c->thrOut, in->cosTilt);
     const bool low = c->state == ALT_STATE_LAND || c->cmdZRef - e->x[0] > p->guardLowDz;
     c->pushTime = aCmd > p->guardThrAcc && low ? c->pushTime + dt : 0.0f;
+    // the accelerometer of this airframe disagrees with good vision by up to 0.9 m/s of dvLeak while the thrust sits at
+    // hover (20261203_030646 holds, 201850 engagement 1: the quad landed on a steady hover); a runaway on bad fixes has
+    // the thrust push the same way the accelerometer's surplus goes. So the disagreement trips with the thrust's vote
+    const bool dvVote = p->guardDvAcc <= 0.0f ||
+                        (c->dvLeak * c->accCmdLpf > 0.0f && fabsf(c->accCmdLpf) > p->guardDvAcc);
     if (p->guardVz > 0.0f && c->vzImu > p->guardVz) {
         guardTrip(c, ALT_GUARD_CLIMB);
-    } else if (p->guardDv > 0.0f && fabsf(c->dvLeak) > p->guardDv) {
+    } else if (p->guardDv > 0.0f && fabsf(c->dvLeak) > p->guardDv && dvVote) {
         guardTrip(c, ALT_GUARD_DISAGREE);
     } else if (p->guardTime > 0.0f && c->pushTime > p->guardTime) {
         guardTrip(c, ALT_GUARD_PUSH);
