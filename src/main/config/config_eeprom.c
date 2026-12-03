@@ -450,6 +450,8 @@ bool loadEEPROM(void)
 #ifdef USE_POS_LOOP
             // and the position loop's
             if (pgN(reg) != PG_POS_LOOP_CONFIG)
+            // and the EKF's
+            if (pgN(reg) != PG_POS_EKF_CONFIG)
 #endif
             {
                 success = false;
