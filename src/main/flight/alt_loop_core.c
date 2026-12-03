@@ -111,8 +111,14 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->guardTau = 2.0f;
     p->dvTau = 2.0f;
     p->biasTau = 2.0f;
+    // the disagreement trips only with the thrust asking for the same way the accelerometer's surplus goes. On the real
+    // good holds (030646 holds 2 and 3, 201850 engagement 1) |dvLeak| peaks at 0.92 m/s with the thrust at hover: 7
+    // false trips at 0.45. With 0.5 m/s^2 of the 1 s mean command none trips and the joint peak min(|dv| / 0.45, |cmd|
+    // / 0.5) is 0.68 of a trip. The sign runaway of the host sim (sign 0.5 and 1.5) pushes the climb thrust: caught at
+    // 1.3-2.3 s with the true height at most 1.07 m (8 seeds). 0.8 lets it reach 1.5 m, 0.4 leaves
+    // 0.83 of a trip on the holds
     p->guardCmdTau = 1.0f;
-    p->guardDvAcc = 0.0f;
+    p->guardDvAcc = 0.5f;
     p->guardThrAcc = 1.0f;
     p->guardLowDz = 0.15f;
     p->guardTime = 0.5f;
