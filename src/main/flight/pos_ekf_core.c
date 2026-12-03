@@ -674,7 +674,7 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->accThrKSigma = 1.5f;
     p->fixSigma = 0.015f;
     p->fixGate = 5.0f;
-    p->fixGateZ = 20.0f;
+    p->fixGateZ = 10.0f;
     p->fixDelayNoise = 1.0f;
     p->yawSigma = 0.05f;
     p->yawGate = 0.52f;
@@ -687,7 +687,8 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->reanchorMax = 0.15f;
     p->reanchorSpread = 0.05f;
     p->gateVarMin = sq(0.03f);
-    p->refusedGateMax = 0.25f;
+    p->refusedGateMaxXy = 0.35f;
+    p->refusedGateMaxZ = 0.25f;
     p->stepK = 3.0f;
     p->fixVelTol = 0.5f;
     p->dpFixMax = 0.03f;
@@ -713,7 +714,7 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->zuptDecim = 5;
     p->gyroZeroSigma = 0.01f;
     p->levelSigma = 0.02f;
-    p->tiltRefEvery = 50;
+    p->tiltRefEvery = 250;
     p->tiltRefSigma = 0.087f;
     p->tiltResetMax = 0.26f;
     p->initSigmaP = 1.0f;
@@ -1286,13 +1287,13 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
     if (strict) {
         // the budget stops growing with the time since the last fused fix when a run of refusals begins, but then it
         // keeps growing at half rate with the run's length (a vision that disagrees consistently wins slowly), up to
-        // refusedGateMax; a fix that fails the step check is refused whatever the budget
+        // refusedGateMaxXy / Z; a fix that fails the step check is refused whatever the budget
         float budget = fixBudget(prm, gateVel, gap);
         if (ch->rejectRun) {
             const float runT = (int32_t)(captureUs - ch->runCap0Us) * 1e-6f;
             const float b0 = fixBudget(prm, gateVel, ch->gapAtRun);
             budget = minf(fixBudget(prm, gateVel, ch->gapAtRun + 0.5f * maxf(runT, 0.0f)),
-                          maxf(b0, sq(prm->refusedGateMax)));
+                          maxf(b0, sq(n == 1 ? prm->refusedGateMaxZ : prm->refusedGateMaxXy)));
             budget = maxf(budget, b0);
         }
         for (int i = 0; i < n; i++) {
@@ -1322,7 +1323,8 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
     for (int i = 0; i < n; i++) {
         yn2 += y[i] * y[i];
     }
-    const bool tooFar = strict && (n == 1 || ch->rejectRun > 0) && prm->refusedGateMax > 0.0f && yn2 > sq(prm->refusedGateMax);
+    const float cap = n == 1 ? prm->refusedGateMaxZ : prm->refusedGateMaxXy;
+    const bool tooFar = strict && (n == 1 || ch->rejectRun > 0) && cap > 0.0f && yn2 > sq(cap);
     if (stepBad || tooFar || (gateSigmas > 0.0f && nis > sq(gateSigmas))) {
         for (int i = 0; i < n; i++) {
             const int a = ax[i];

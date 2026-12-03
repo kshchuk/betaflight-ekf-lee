@@ -835,6 +835,7 @@ static runOut_t strictRun(hov_t *h, int axis, int n, double (*vis)(double t, int
 }
 
 static double visStep03(double t, int i) { (void)t; (void)i; return 0.3; }
+static double visStep05(double t, int i) { (void)t; (void)i; return 0.5; }
 static double visStep02(double t, int i) { (void)t; (void)i; return 0.2; }
 static double visZLow(double t, int i) { (void)t; (void)i; return 0.5; }       // the height reads 0.5 m low (z = 1.0 - 0.5)
 static double visDescent(double t, int i) { (void)i; return 0.8 - 0.3 * t; }
@@ -912,12 +913,20 @@ static void testPolicy(void)
     CHECK(h.e.xy.rejected == 1 && h.e.xy.rejectRun == 1 && fabsf(h.e.pos[0]) < 0.01f, "outlier: rejected %d x %g", h.e.xy.rejected, h.e.pos[0]);
 
     // strict policy v2 (replay failures):
-    // a vision 0.3 m off (beyond the 0.25 m cap), consistent: stays refused for good, nothing moves (the guards land the quad)
+    // a 0.3 m xy step of a smooth vision (030345): inside the xy cap (0.35 m), refused until the gate has widened (about a
+    // second), then followed with nothing running away; a 0.5 m xy step is beyond it and stays refused for good
     hovInit(&h, &prm);
     hovSettle(&h, 50);
     h.in.strict = h.in.strictZ = true;
     runOut_t r = strictRun(&h, 0, 80, visStep03, 0.0);
-    CHECK(r.tFirst < 0 && r.devBefore < 0.02 && fabsf(h.e.pos[0]) < 0.02f, "0.3 m step: fused at %.2f s, drift %.3f m, x %g", r.tFirst, r.devBefore, h.e.pos[0]);
+    CHECK(r.tFirst > 0.3 && r.tFirst < 1.6 && r.devBefore < 0.02 && fabsf(h.e.pos[0] - 0.3f) < 0.04f && r.posMax < 0.38,
+          "0.3 m xy step: followed from %.2f s, drift before %.3f m, x %g (max %g)", r.tFirst, r.devBefore, h.e.pos[0], r.posMax);
+    printf("5 policy v2: 0.3 m xy step followed from %.2f s; ", r.tFirst);
+    hovInit(&h, &prm);
+    hovSettle(&h, 50);
+    h.in.strict = h.in.strictZ = true;
+    r = strictRun(&h, 0, 80, visStep05, 0.0);
+    CHECK(r.tFirst < 0 && r.devBefore < 0.02 && fabsf(h.e.pos[0]) < 0.02f, "0.5 m xy step: fused at %.2f s, drift %.3f m, x %g", r.tFirst, r.devBefore, h.e.pos[0]);
     // the same at z: the height reading 0.5 m low stays refused (z gate 20 sigma or not)
     hovInit(&h, &prm);
     hovSettle(&h, 50);
@@ -932,7 +941,7 @@ static void testPolicy(void)
     h.in.strict = h.in.strictZ = true;
     r = strictRun(&h, 0, 40, visStep02, 0.0);
     CHECK(r.tFirst >= 0 && r.tFirst < 1.0 && fabsf(h.e.pos[0] - 0.2f) < 0.04f && r.posMax < 0.26, "0.2 m step: followed from %.2f s, x %g (max %g)", r.tFirst, h.e.pos[0], r.posMax);
-    printf("5 policy v2: 0.3 m / z 0.5 m low stay refused, 0.2 m followed from %.2f s (max %.3f); ", r.tFirst, r.posMax);
+    printf("0.5 m xy / z 0.5 m low stay refused, 0.2 m followed from %.2f s (max %.3f); ", r.tFirst, r.posMax);
 
     // a vision 13 cm off, agreeing: inside the widened gate, so fused in steps of at most dpFixMax
     hovInit(&h, &prm);
@@ -1905,7 +1914,7 @@ static void testTiltAnchor(void)
         const double tilt0 = tiltErrDeg(Rt, h.e.q);
         h.in.upValid = true;
         memcpy(h.in.upBody, upTrue, sizeof(upTrue));
-        hovSteps(&h, 120);
+        hovSteps(&h, 300);                  // the anchor runs once a second
         const double tilt1 = tiltErrDeg(Rt, h.e.q);
         printf("tilt anchor: %.1f deg off -> %.2f deg after the reset (resets %d), heading moved %.4f rad, P_vv %.3f\n", tilt0, tilt1, h.e.tiltResets, wrap(posEkfYaw(&h.e) - psi0), h.e.P[3][3]);
         CHECK(h.e.tiltResets == 1 && tilt1 < 0.5 && fabs(wrap(posEkfYaw(&h.e) - psi0)) < 0.02, "tilt reset: resets %d tilt %g heading %g", h.e.tiltResets, tilt1, wrap(posEkfYaw(&h.e) - psi0));
@@ -1925,7 +1934,7 @@ static void testTiltAnchor(void)
         h.in.upValid = true;
         memcpy(h.in.upBody, upTrue, sizeof(upTrue));
         const double tilt0 = tiltErrDeg(Rt, h.e.q);
-        hovSteps(&h, 400);
+        hovSteps(&h, 2000);
         const double tilt1 = tiltErrDeg(Rt, h.e.q);
         CHECK(h.e.tiltRefFused >= 5 && h.e.tiltResets == 0 && tilt1 < 0.8 * tilt0, "tilt anchor: fused %d resets %d tilt %g -> %g", h.e.tiltRefFused, h.e.tiltResets, tilt0, tilt1);
     }
@@ -1946,7 +1955,7 @@ static void testTiltAnchor(void)
         h.in.upValid = true;
         memcpy(h.in.upBody, upTrue, sizeof(upTrue));
         const double tilt0 = tiltErrDeg(Rt, h.e.q);
-        hovSteps(&h, 500);
+        hovSteps(&h, 2000);
         const double tilt1 = tiltErrDeg(Rt, h.e.q);
         CHECK(h.e.tiltResets == 0 && tilt1 < 0.7 * tilt0, "collapsed tilt: resets %d tilt %g -> %g", h.e.tiltResets, tilt0, tilt1);
     }
