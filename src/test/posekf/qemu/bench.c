@@ -55,7 +55,7 @@ static posEkf_t E;
 static uint32_t tagSum[16], tagMax[16], tagN[16];
 static int tagOf(void)
 {
-    if (E.blkCount + 1 >= POS_EKF_COV_DECIM) return 0;                       // cov block
+    if (E.blkDt + 0.004f >= POS_EKF_COV_DT) return 0;                       // cov block
     if (E.histNew >= POS_EKF_HIST_FLUSH && (!E.fqCount || E.histNew >= POS_EKF_HIST_FLUSH + 8)) return 1;   // flush
     if (E.fqCount) return 2 + E.fq[E.fqHead].stage;                               // 2 yaw, 3 xy gate, 4 xy fuse, 5 z
     if (E.histNew >= POS_EKF_HIST_FLUSH) return 1;
