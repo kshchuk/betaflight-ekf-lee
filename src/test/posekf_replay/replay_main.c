@@ -209,6 +209,11 @@ typedef struct {
 #ifdef HAVE_EKF
     posEkf_t ekf;
     bool ekfOn;
+    // fixes the EKF has queued (posEkfFix is asynchronous): their records wait for the result
+    struct { float o[40]; double t; int tag; uint16_t expect; } pend[16];
+    int npend;
+    bool noEmit;
+    int curTag;
 #endif
 } sim_t;
 
@@ -265,6 +270,40 @@ static void simInit(sim_t *s, bool kfOn, bool ekfOn)
 #endif
 }
 
+#ifdef HAVE_EKF
+static void ekfFillFix(sim_t *s, float *o, uint8_t mask)
+{
+    o[20] = mask;
+    o[21] = s->ekf.xy.lastInnov[0]; o[22] = s->ekf.xy.lastInnov[1]; o[23] = s->ekf.z.lastInnov[2];
+    o[24] = s->ekf.xy.rejectRun; o[25] = s->ekf.z.rejectRun;
+    o[26] = s->ekf.xy.fused; o[27] = s->ekf.xy.rejected; o[28] = s->ekf.z.fused; o[29] = s->ekf.z.rejected;
+    o[30] = s->ekf.xy.lastNis; o[31] = s->ekf.z.lastNis;
+    o[32] = s->ekf.yawFused; o[33] = s->ekf.yawRejected; o[34] = s->ekf.dragFused; o[35] = s->ekf.dragRejected;
+}
+
+// emit the records of the queued fixes that have completed
+static void ekfCollect(sim_t *s)
+{
+    while (s->npend && (int16_t)(s->ekf.fixSeq - s->pend[0].expect) >= 0) {
+        const uint8_t mask = s->ekf.lastFixFlags;
+        if (mask & 1) {
+            if (s->settleE < 255) {
+                s->settleE++;
+            }
+        }
+        if (!s->ekf.xy.initialised) {
+            s->settleE = 0;
+        }
+        if (!s->noEmit) {
+            ekfFillFix(s, s->pend[0].o, mask);
+            emit(R_FIX, s->pend[0].tag, s->pend[0].t, s->pend[0].o, 40);
+        }
+        memmove(&s->pend[0], &s->pend[1], (size_t)(s->npend - 1) * sizeof(s->pend[0]));
+        s->npend--;
+    }
+}
+#endif
+
 // one IMU micro-step: the packet's sub-step divided into drvSub parts, at the FC's control rate
 static void simMicro(sim_t *s, const ev_t *e, double tEnd, float dt, const float dth[3], const float dv[3])
 {
@@ -318,6 +357,7 @@ static void simMicro(sim_t *s, const ev_t *e, double tEnd, float dt, const float
         in.strictZ = zStrict;
         in.strict = zStrict && s->settleE >= 4;
         posEkfPredict(&s->ekf, &in);
+        ekfCollect(s);
     }
 #endif
 }
@@ -366,18 +406,15 @@ static int simFix(sim_t *s, const ev_t *e, float *o)
         if (s->ekf.xy.initialised && (int32_t)(nowUs - s->ekf.xy.lastRxUs) > gapUs) {
             s->settleE = 0;
         }
-        const uint8_t m = posEkfFix(&s->ekf, pos, e->hasYaw, e->yaw, capUs, e->sigma, nowUs);
-        if (!s->ekf.xy.initialised) {
-            s->settleE = 0;
-        } else if ((m & 1) && s->settleE < 255) {
-            s->settleE++;
+        if (s->npend < 16 && posEkfFix(&s->ekf, pos, e->hasYaw, e->yaw, capUs, e->sigma, nowUs)) {
+            const int i = s->npend++;
+            memcpy(s->pend[i].o, o, 40 * sizeof(float));
+            s->pend[i].t = e->t;
+            s->pend[i].tag = s->curTag;
+            s->pend[i].expect = (uint16_t)(s->ekf.fixSeq + posEkfFixPending(&s->ekf));
+            return -1;                  // the record is emitted when the fix completes (ekfCollect)
         }
-        o[20] = m;
-        o[21] = s->ekf.xy.lastInnov[0]; o[22] = s->ekf.xy.lastInnov[1]; o[23] = s->ekf.z.lastInnov[2];
-        o[24] = s->ekf.xy.rejectRun; o[25] = s->ekf.z.rejectRun;
-        o[26] = s->ekf.xy.fused; o[27] = s->ekf.xy.rejected; o[28] = s->ekf.z.fused; o[29] = s->ekf.z.rejected;
-        o[30] = s->ekf.xy.lastNis; o[31] = s->ekf.z.lastNis;
-        o[32] = s->ekf.yawFused; o[33] = s->ekf.yawRejected; o[34] = s->ekf.dragFused; o[35] = s->ekf.dragRejected;
+        o[20] = 0;
     }
 #endif
     return 40;
@@ -433,6 +470,9 @@ static void coast(const sim_t *s0, const ev_t *evs, size_t n, size_t from, int t
 {
     sim_t *s = malloc(sizeof(*s));
     memcpy(s, s0, sizeof(*s));
+#ifdef HAVE_EKF
+    s->noEmit = true;
+#endif
     const double tStart = evs[from - 1].t;
     int next = 0;
     float st[64], o[64];
@@ -556,8 +596,11 @@ int main(int argc, char **argv)
                 pk++;
             }
         } else {
+            s->curTag = (int)pk;
             const int k = simFix(s, e, o);
-            emit(R_FIX, (int)pk, e->t, o, k);
+            if (k > 0) {
+                emit(R_FIX, (int)pk, e->t, o, k);
+            }
         }
     }
     fclose(outF);
