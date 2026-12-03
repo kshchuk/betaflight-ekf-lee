@@ -52,6 +52,54 @@ float posEkfTiltDiff(const posEkf_t *e, float rMat[3][3])
     return acosf(d > 1.0f ? 1.0f : (d < -1.0f ? -1.0f : d));
 }
 
+void posEkfParamsFromScaled(posEkfParams_t *p, const posEkfScaled_t *c)
+{
+    posEkfParamsDefaults(p);
+    p->accNoise = c->accNoise * 0.01f;
+    p->gyroNoise = c->gyroNoise * 1e-4f;
+    p->accBiasNoise = c->accBiasNoise * 0.001f;
+    p->gyroBiasNoise = c->gyroBiasNoise * 1e-6f;
+    p->accBiasMax = c->accBiasMax * 0.01f;
+    p->gyroBiasMax = c->gyroBiasMax * 0.001f;
+    p->accThrK = c->accThrK * 0.01f;
+    p->accThrKnee = c->accThrKnee * 0.001f;
+    p->accThrKSigma = c->accThrKSigma * 0.01f;
+    p->fixSigma = c->fixSigmaMm * 0.001f;
+    p->fixGate = c->fixGate;
+    p->fixGateZ = c->fixGateZ;
+    p->yawSigma = c->yawSigma * 0.001f;
+    p->yawGate = c->yawGate * DEG2RAD;
+    p->gateVelXy = c->gateVelXy * 0.01f;
+    p->gateVelZ = c->gateVelZ * 0.01f;
+    p->gateAcc = c->gateAcc * 0.01f;
+    p->dvFixMax = c->dvFixMax * 0.01f;
+    p->dbFixMax = c->dbFixMax * 0.001f;
+    p->reanchorMax = c->reanchorMaxMm * 0.001f;
+    p->refusedGateMaxXy = c->refusedGateXyMm * 0.001f;
+    p->refusedGateMaxZ = c->refusedGateZMm * 0.001f;
+    p->dragK[0] = c->dragKx * 0.001f;
+    p->dragK[1] = c->dragKy * 0.001f;
+    p->dragOff[0] = c->dragOffX * 0.001f;
+    p->dragOff[1] = c->dragOffY * 0.001f;
+    p->dragScale = c->dragScale;
+    p->dragRpmRef = c->dragRpmRef * 100.0f;
+    p->dragSigma = c->dragSigma * 0.01f;
+    p->dragGate = c->dragGate;
+    p->dragInnovMax = c->dragInnovMax * 0.01f;
+    p->dragDvMax = c->dragDvMax * 0.001f;
+    p->dragDecim = c->dragDecim;
+    p->dragEvery = c->dragEvery;
+    p->dragRateMax = c->dragRateMax * DEG2RAD;
+    p->dragOn = c->dragOn != 0;
+    p->zuptSigma = c->zuptSigma * 0.001f;
+    p->zuptDecim = c->zuptDecim;
+    p->gyroZeroSigma = c->gyroZeroSigma * 1e-4f;
+    p->levelSigma = c->levelSigma * 0.001f;
+    p->tiltRefEvery = c->tiltRefEvery;
+    p->tiltRefSigma = c->tiltRefSigma * 0.001f;
+    p->tiltResetMax = c->tiltResetMax * DEG2RAD;
+}
+
 /* ------------------------------------------------------------------ mirror */
 
 // u' P_ba u and e_row' P u over the bias block (indices 9..11)

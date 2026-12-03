@@ -36,6 +36,7 @@
 #include <stdint.h>
 
 #include "common/time.h"
+#include "flight/pos_ekf_link.h"
 #include "pg/pg.h"
 
 #define POS_EKF_EST_KF      0
@@ -44,39 +45,7 @@
 typedef struct posEkfConfig_s {
     uint8_t est;                // pos_loop_est: KF (the loops' own filters, default) or EKF
     uint16_t rateHz;            // pos_ekf_rate_hz
-    uint16_t accNoise;          // pos_ekf_acc_noise: 0.01 m/s^2/sqrt(Hz)
-    uint16_t gyroNoise;         // pos_ekf_gyro_noise: 1e-4 rad/s/sqrt(Hz)
-    uint16_t accBiasNoise;      // pos_ekf_acc_bias_noise: 0.001 m/s^2/sqrt(s)
-    uint16_t gyroBiasNoise;     // pos_ekf_gyro_bias_noise: 1e-6 rad/s/sqrt(s)
-    uint16_t accBiasMax;        // pos_ekf_acc_bias_max: 0.01 m/s^2
-    uint16_t gyroBiasMax;       // pos_ekf_gyro_bias_max: 0.001 rad/s
-    uint16_t accThrK;           // pos_ekf_acc_thr_k: 0.01 m/s^2 the accelerometer reads low per unit throttle
-    uint16_t accThrKnee;        // pos_ekf_acc_thr_knee: 0.001 throttle
-    uint16_t accThrKSigma;      // pos_ekf_acc_thr_k_sigma: 0.01 m/s^2 per unit throttle
-    uint16_t fixSigmaMm;        // pos_ekf_fix_sigma
-    uint8_t fixGate;            // pos_ekf_fix_gate: sigmas
-    uint16_t yawSigma;          // pos_ekf_yaw_sigma: 0.001 rad
-    uint8_t yawGate;            // pos_ekf_yaw_gate: deg
-    uint8_t gateVelXy;          // pos_ekf_gate_vel_xy: 0.01 m/s
-    uint8_t gateVelZ;           // pos_ekf_gate_vel_z: 0.01 m/s
-    uint8_t gateAcc;            // pos_ekf_gate_acc: 0.01 m/s^2
-    uint8_t dvFixMax;           // pos_ekf_dv_fix_max: 0.01 m/s (0 = no clamp)
-    uint8_t dbFixMax;           // pos_ekf_db_fix_max: 0.001 m/s^2 (0 = no clamp)
-    uint16_t reanchorMaxMm;     // pos_ekf_reanchor_max
-    uint16_t reanchorSpreadMm;  // pos_ekf_reanchor_spread
-    uint16_t dragKx, dragKy;    // pos_ekf_drag_kx, _ky: 0.001 1/s
-    int16_t dragOffX, dragOffY; // pos_ekf_drag_off_x, _y: 0.001 m/s^2
-    uint8_t dragScale;          // pos_ekf_drag_scale: 0 none, 1 f_z / g, 2 rpm / pos_ekf_drag_rpm_ref
-    uint16_t dragRpmRef;        // pos_ekf_drag_rpm_ref: 100 rpm (0 = the core's default)
-    uint16_t dragSigma;         // pos_ekf_drag_sigma: 0.01 m/s^2
-    uint8_t dragGate;           // pos_ekf_drag_gate: sigmas
-    uint8_t dragDecim;          // pos_ekf_drag_decim: EKF steps per drag update
-    uint16_t dragRateMax;       // pos_ekf_drag_rate_max: deg/s
-    uint8_t dragOn;             // pos_ekf_drag_on
-    uint16_t zuptSigma;         // pos_ekf_zupt_sigma: 0.001 m/s
-    uint8_t zuptDecim;          // pos_ekf_zupt_decim
-    uint16_t gyroZeroSigma;     // pos_ekf_gyro_zero_sigma: 1e-4 rad/s
-    uint16_t levelSigma;        // pos_ekf_level_sigma: 0.001 rad
+    posEkfScaled_t s;           // the tunables (flight/pos_ekf_link.h has the units)
 } posEkfConfig_t;
 
 PG_DECLARE(posEkfConfig_t, posEkfConfig);

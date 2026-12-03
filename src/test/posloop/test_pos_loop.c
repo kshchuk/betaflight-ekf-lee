@@ -971,6 +971,29 @@ static void testEkfConvention(void)
     }
 }
 
+// the firmware's settings are what the core was tuned with: the reset values of the pos_ekf_* settings (their scaled
+// integers) map to the core's own defaults, within the scaling's rounding. A core with new defaults fails here until
+// POS_EKF_SCALED_DEFAULTS follows.
+static void testEkfSettings(void)
+{
+    const posEkfScaled_t sc = POS_EKF_SCALED_DEFAULTS;
+    posEkfParams_t a, b;
+    posEkfParamsFromScaled(&a, &sc);
+    posEkfParamsDefaults(&b);
+    int bad = 0;
+#define SAME(f) do { if (fabsf((float)(a.f) - (float)(b.f)) > 0.02f * fabsf((float)(b.f)) + 1e-9f) { bad++; \
+    printf("  settings default differs: %s %g against the core's %g\n", #f, (double)a.f, (double)b.f); } } while (0)
+    SAME(accNoise); SAME(gyroNoise); SAME(accBiasNoise); SAME(gyroBiasNoise); SAME(accBiasMax); SAME(gyroBiasMax);
+    SAME(accThrK); SAME(accThrKnee); SAME(accThrKSigma); SAME(fixSigma); SAME(fixGate); SAME(fixGateZ); SAME(yawSigma);
+    SAME(yawGate); SAME(gateVelXy); SAME(gateVelZ); SAME(gateAcc); SAME(dvFixMax); SAME(dbFixMax); SAME(reanchorMax);
+    SAME(refusedGateMaxXy); SAME(refusedGateMaxZ); SAME(dragK[0]); SAME(dragK[1]); SAME(dragOff[0]); SAME(dragOff[1]);
+    SAME(dragScale); SAME(dragRpmRef); SAME(dragSigma); SAME(dragGate); SAME(dragInnovMax); SAME(dragDvMax);
+    SAME(dragDecim); SAME(dragEvery); SAME(dragRateMax); SAME(dragOn); SAME(zuptSigma); SAME(zuptDecim);
+    SAME(gyroZeroSigma); SAME(levelSigma); SAME(tiltRefEvery); SAME(tiltRefSigma); SAME(tiltResetMax);
+#undef SAME
+    CHECK(bad == 0, "the pos_ekf_* settings' defaults are the core's defaults");
+}
+
 // the mirror and the write-backs
 static void testEkfLink(void)
 {
@@ -1193,6 +1216,7 @@ int main(int argc, char **argv)
 #ifdef TEST_EKF
     printf("--- pos_loop_est = EKF ---\n");
     testEkfConvention();
+    testEkfSettings();
     testEkfLink();
     ekfMode = true;
     printf("closed loop with the EKF as the estimator (the KF's pass criteria):\n");

@@ -56,6 +56,66 @@
 void posEkfSetVertical(posEkf_t *e, float dz, float dvz, float dbUp);
 void posEkfInflate(posEkf_t *e, const float varV[3], const float varBaWorld[3]);
 
+// The firmware's settings of the EKF, scaled integers (pos_ekf_*): the units are in the comments. Parameters not listed
+// keep the core's defaults. POS_EKF_SCALED_DEFAULTS is the one list of defaults (the settings' reset values), and a host
+// test holds it to posEkfParamsDefaults().
+typedef struct posEkfScaled_s {
+    uint16_t accNoise;          // 0.01 m/s^2/sqrt(Hz)
+    uint16_t gyroNoise;         // 1e-4 rad/s/sqrt(Hz)
+    uint16_t accBiasNoise;      // 0.001 m/s^2/sqrt(s)
+    uint16_t gyroBiasNoise;     // 1e-6 rad/s/sqrt(s)
+    uint16_t accBiasMax;        // 0.01 m/s^2
+    uint16_t gyroBiasMax;       // 0.001 rad/s
+    uint16_t accThrK;           // 0.01 m/s^2 the accelerometer reads low per unit throttle
+    uint16_t accThrKnee;        // 0.001 throttle
+    uint16_t accThrKSigma;      // 0.01 m/s^2 per unit throttle
+    uint16_t fixSigmaMm;
+    uint8_t fixGate;            // sigmas, xy
+    uint8_t fixGateZ;           // sigmas, z
+    uint16_t yawSigma;          // 0.001 rad
+    uint8_t yawGate;            // deg
+    uint8_t gateVelXy;          // 0.01 m/s
+    uint8_t gateVelZ;           // 0.01 m/s
+    uint8_t gateAcc;            // 0.01 m/s^2
+    uint8_t dvFixMax;           // 0.01 m/s (0 = no clamp)
+    uint8_t dbFixMax;           // 0.001 m/s^2 (0 = no clamp)
+    uint16_t reanchorMaxMm;
+    uint16_t refusedGateXyMm;   // strict: a refused run never widens the gate past this
+    uint16_t refusedGateZMm;
+    uint16_t dragKx, dragKy;    // 0.001 1/s
+    int16_t dragOffX, dragOffY; // 0.001 m/s^2
+    uint8_t dragScale;          // 0 none, 1 f_z / g, 2 rpm / dragRpmRef
+    uint16_t dragRpmRef;        // 100 rpm
+    uint16_t dragSigma;         // 0.01 m/s^2
+    uint8_t dragGate;           // sigmas
+    uint16_t dragInnovMax;      // 0.01 m/s^2 (0 = no limit)
+    uint16_t dragDvMax;         // 0.001 m/s (0 = no limit)
+    uint8_t dragDecim;          // predicts per drag window
+    uint8_t dragEvery;          // windows per drag update
+    uint16_t dragRateMax;       // deg/s
+    uint8_t dragOn;
+    uint16_t zuptSigma;         // 0.001 m/s
+    uint8_t zuptDecim;
+    uint16_t gyroZeroSigma;     // 1e-4 rad/s
+    uint16_t levelSigma;        // 0.001 rad
+    uint16_t tiltRefEvery;      // predicts per Betaflight tilt anchor
+    uint16_t tiltRefSigma;      // 0.001 rad
+    uint8_t tiltResetMax;       // deg
+} posEkfScaled_t;
+
+#define POS_EKF_SCALED_DEFAULTS { \
+    .accNoise = 10, .gyroNoise = 50, .accBiasNoise = 30, .gyroBiasNoise = 200, .accBiasMax = 100, .gyroBiasMax = 100, \
+    .accThrK = 470, .accThrKnee = 290, .accThrKSigma = 150, .fixSigmaMm = 15, .fixGate = 5, .fixGateZ = 10, \
+    .yawSigma = 50, .yawGate = 30, .gateVelXy = 8, .gateVelZ = 5, .gateAcc = 30, .dvFixMax = 10, .dbFixMax = 20, \
+    .reanchorMaxMm = 150, .refusedGateXyMm = 350, .refusedGateZMm = 250, .dragKx = 750, .dragKy = 750, \
+    .dragOffX = -80, .dragOffY = -85, .dragScale = 0, .dragRpmRef = 250, .dragSigma = 55, .dragGate = 5, \
+    .dragInnovMax = 300, .dragDvMax = 50, .dragDecim = 5, .dragEvery = 2, .dragRateMax = 172, .dragOn = 1, \
+    .zuptSigma = 20, .zuptDecim = 5, .gyroZeroSigma = 100, .levelSigma = 20, .tiltRefEvery = 250, .tiltRefSigma = 87, \
+    .tiltResetMax = 15 }
+
+// core defaults, then the scaled settings over them
+void posEkfParamsFromScaled(posEkfParams_t *p, const posEkfScaled_t *s);
+
 typedef struct posEkfLinkIn_s {
     float dt;               // s since the previous step
     uint32_t nowUs;

@@ -51,39 +51,7 @@ PG_REGISTER_WITH_RESET_TEMPLATE(posEkfConfig_t, posEkfConfig, PG_POS_EKF_CONFIG,
 PG_RESET_TEMPLATE(posEkfConfig_t, posEkfConfig,
     .est = POS_EKF_EST_KF,
     .rateHz = 250,
-    .accNoise = 10,
-    .gyroNoise = 20,
-    .accBiasNoise = 10,
-    .gyroBiasNoise = 200,
-    .accBiasMax = 100,
-    .gyroBiasMax = 100,
-    .accThrK = 470,
-    .accThrKnee = 290,
-    .accThrKSigma = 150,
-    .fixSigmaMm = 15,
-    .fixGate = 5,
-    .yawSigma = 50,
-    .yawGate = 30,
-    .gateVelXy = 8,
-    .gateVelZ = 5,
-    .gateAcc = 30,
-    .dvFixMax = 10,
-    .dbFixMax = 20,
-    .reanchorMaxMm = 150,
-    .reanchorSpreadMm = 50,
-    .dragKx = 600, .dragKy = 900,
-    .dragOffX = -80, .dragOffY = -85,
-    .dragScale = 0,
-    .dragRpmRef = 0,
-    .dragSigma = 40,
-    .dragGate = 5,
-    .dragDecim = 5,
-    .dragRateMax = 172,
-    .dragOn = 1,
-    .zuptSigma = 20,
-    .zuptDecim = 5,
-    .gyroZeroSigma = 100,
-    .levelSigma = 20,
+    .s = POS_EKF_SCALED_DEFAULTS,
 );
 
 static posEkfLink_t link;
@@ -96,47 +64,9 @@ static timeUs_t lastTaskUs;
 
 static void paramsFromConfig(posEkfParams_t *p)
 {
-    const posEkfConfig_t *c = posEkfConfig();
-    posEkfParamsDefaults(p);
-    p->accNoise = c->accNoise * 0.01f;
-    p->gyroNoise = c->gyroNoise * 1e-4f;
-    p->accBiasNoise = c->accBiasNoise * 0.001f;
-    p->gyroBiasNoise = c->gyroBiasNoise * 1e-6f;
-    p->accBiasMax = c->accBiasMax * 0.01f;
-    p->gyroBiasMax = c->gyroBiasMax * 0.001f;
-    p->accThrK = c->accThrK * 0.01f;
-    p->accThrKnee = c->accThrKnee * 0.001f;
-    p->accThrKSigma = c->accThrKSigma * 0.01f;
-    p->fixSigma = c->fixSigmaMm * 0.001f;
-    p->fixGate = c->fixGate;
-    p->yawSigma = c->yawSigma * 0.001f;
-    p->yawGate = DEGREES_TO_RADIANS(c->yawGate);
+    posEkfParamsFromScaled(p, &posEkfConfig()->s);
     // the loops' own timing: the fix timeout is the position loop's (the settle counts and fixOk use it too)
     p->fixTimeout = posLoopConfig()->fixTimeoutMs * 0.001f;
-    p->gateVelXy = c->gateVelXy * 0.01f;
-    p->gateVelZ = c->gateVelZ * 0.01f;
-    p->gateAcc = c->gateAcc * 0.01f;
-    p->dvFixMax = c->dvFixMax * 0.01f;
-    p->dbFixMax = c->dbFixMax * 0.001f;
-    p->reanchorMax = c->reanchorMaxMm * 0.001f;
-    p->reanchorSpread = c->reanchorSpreadMm * 0.001f;
-    p->dragK[0] = c->dragKx * 0.001f;
-    p->dragK[1] = c->dragKy * 0.001f;
-    p->dragOff[0] = c->dragOffX * 0.001f;
-    p->dragOff[1] = c->dragOffY * 0.001f;
-    p->dragScale = c->dragScale;
-    if (c->dragRpmRef) {
-        p->dragRpmRef = c->dragRpmRef * 100.0f;
-    }
-    p->dragSigma = c->dragSigma * 0.01f;
-    p->dragGate = c->dragGate;
-    p->dragDecim = c->dragDecim;
-    p->dragRateMax = DEGREES_TO_RADIANS(c->dragRateMax);
-    p->dragOn = c->dragOn;
-    p->zuptSigma = c->zuptSigma * 0.001f;
-    p->zuptDecim = c->zuptDecim;
-    p->gyroZeroSigma = c->gyroZeroSigma * 1e-4f;
-    p->levelSigma = c->levelSigma * 0.001f;
 }
 
 void posEkfSetup(void)
