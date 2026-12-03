@@ -516,8 +516,8 @@ static void disengage(altLoopCore_t *c)
 }
 
 // touchdown while descending: thrust below hover without descent for landTime, or an impact near the floor followed
-// by stillness
-static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, float dt)
+// by stillness (blind: the impact alone, the climb rate is dead reckoning)
+static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, bool blind, float dt)
 {
     const altLoopParams_t *p = &c->p;
     const float vz = c->est.x[1];
@@ -533,7 +533,10 @@ static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, float dt)
     }
     if (c->impactTime > 0.0f) {
         c->impactTime -= dt;
-        if (fabsf(vz) < 2.0f * p->landVzTol) {
+        // blind, the climb rate is dead reckoning: 20261203_201850 engagement 3 hit the floor at 161.66 s with the
+        // estimate still at -1 m/s (-0.15..-0.27 after the spike), never called it down, and ran the motors at 92 %
+        // of hover on the floor for 2.6 s
+        if (blind || fabsf(vz) < 2.0f * p->landVzTol) {
             c->contactTime += dt * (p->landTime / IMPACT_STILL_S);
         }
     } else if ((lowThrust && notDescending && nearFloor) || floorPush) {
@@ -801,7 +804,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         }
         if (vzSp >= -0.05f) {
             c->contactTime = c->impactTime = 0.0f;
-        } else if (touchdown(c, in->cosTilt, nearFloor, dt)) {
+        } else if (touchdown(c, in->cosTilt, nearFloor, false, dt)) {
             c->touchdowns++;
             c->thrOut = 0.0f;
             setState(c, ALT_STATE_GROUND);
@@ -850,7 +853,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         }
         // blind, the touchdown detector has only a dead-reckoned climb rate and bias (20261203_030345: 6.6 s skidding
         // on the floor at the band's top, the estimate 11 m under it); by blindLandMax the band has long brought it down
-        if (touchdown(c, in->cosTilt, nearFloor, dt) || (blind && c->blindTime > p->blindLandMax)) {
+        if (touchdown(c, in->cosTilt, nearFloor, blind, dt) || (blind && c->blindTime > p->blindLandMax)) {
             c->touchdowns++;
             c->thrOut = 0.0f;
             if (c->failsafe) {
