@@ -354,6 +354,10 @@ static void simMicro(sim_t *s, const ev_t *e, double tEnd, float dt, const float
         in.throttle = drvEkfThr ? s->thrLagE : thr;
         in.onGround = floorF;
         in.airborne = drvEkfAir ? (air || phys) : air;
+        in.upValid = true;                  // Betaflight's earth-up in body FLU: the Mahony's rMat row 2
+        for (int i = 0; i < 3; i++) {
+            in.upBody[i] = s->mh.R[2][i];
+        }
         in.strictZ = zStrict;
         in.strict = zStrict && s->settleE >= 4;
         posEkfPredict(&s->ekf, &in);
