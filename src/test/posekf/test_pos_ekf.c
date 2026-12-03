@@ -1349,7 +1349,7 @@ typedef struct {
     int nNees;
     int fixes, refused;
     double tiltMax;                     // largest tilt error from 3 s to tFix
-    int tiltResets;
+    int tiltResets, impacts;
 } simOut_t;
 
 static void simPose(const sim_t *c, double t, double k, tpose_t *o)
@@ -1543,6 +1543,7 @@ static void simulate(const sim_t *c, simOut_t *out)
         }
         if (k + 1 == nEnd) {
             out->tiltResets = e.tiltResets;
+            out->impacts = e.impacts;
             double dp[3], dv[3];
             for (int i = 0; i < 3; i++) {
                 dp[i] = b.p[i] - e.pos[i];
@@ -1979,7 +1980,7 @@ static void testLockout(void)
     const int nSeeds = 24;
     int divergedOff = 0, divergedOn = 0;
     double tiltMaxOn = 0, tiltMaxOff = 0, pOn = 0;
-    int resets = 0;
+    int resets = 0, impacts = 0;
     for (int anchor = 0; anchor < 2; anchor++) {
         for (int r = 0; r < nSeeds; r++) {
             sim_t c;
@@ -1995,14 +1996,15 @@ static void testLockout(void)
                 tiltMaxOn = fmax(tiltMaxOn, o.tiltMax);
                 pOn += o.errP * o.errP;
                 resets += o.tiltResets;
+                impacts += o.impacts;
             } else {
                 divergedOff += o.errP > 3.0;
                 tiltMaxOff = fmax(tiltMaxOff, o.tiltMax);
             }
         }
     }
-    printf("lock-out check (fast, truth noise 0.10, dragSigma 0.4, %d seeds): no anchor: %d diverged, tilt up to %.1f deg; anchor: %d diverged, tilt up to %.1f deg, blind-end |p| rms %.2f m, %d resets\n",
-           nSeeds, divergedOff, tiltMaxOff, divergedOn, tiltMaxOn, sqrt(pOn / nSeeds), resets);
+    printf("lock-out check (fast, truth noise 0.10, dragSigma 0.4, %d seeds): no anchor: %d diverged, tilt up to %.1f deg; anchor: %d diverged, tilt up to %.1f deg, blind-end |p| rms %.2f m, %d resets, %d impacts in %d s of flight\n",
+           nSeeds, divergedOff, tiltMaxOff, divergedOn, tiltMaxOn, sqrt(pOn / nSeeds), resets, impacts, nSeeds * 19);
     // the anchor (5 deg sigma, reset at 15 deg) is a divergence guard, not a tilt source: no seed ends at the tilt of the lock-out
     CHECK(divergedOn <= divergedOff && tiltMaxOn < 15.0, "lock-out with the anchor: %d diverged (%d without), tilt up to %g deg", divergedOn, divergedOff, tiltMaxOn);
 }
@@ -2055,6 +2057,52 @@ static void testSlowTask(void)
     }
 }
 
+/* ---------------------------------------------------------------- impact (030345: a hop, a wrong v, the xy locked out) */
+
+static void impactRun(float impactAcc, bool spike, double *tRec, double *vy, int *impacts)
+{
+    posEkfParams_t prm;
+    posEkfParamsDefaults(&prm);
+    prm.impactAcc = impactAcc;
+    hov_t h;
+    hovInit(&h, &prm);
+    h.in.airborne = true;
+    hovSettle(&h, 50);
+    h.in.strict = h.in.strictZ = true;
+    if (spike) {
+        h.in.dVel[0] = (float)(15.0 * 0.004);           // |f| 9.8 -> 18: the hop's impact
+        hovSteps(&h, 1);
+        h.in.dVel[0] = 0.0f;
+    }
+    h.e.vel[1] = 0.5f;                                  // what the hop left: a wrong velocity
+    const uint32_t us0 = h.us;
+    *tRec = -1.0;
+    for (int i = 0; i < 20 && *tRec < 0; i++) {
+        hovSteps(&h, 6);
+        const double t = (h.us - us0) * 1e-6;
+        hovFix(&h, 0.0, 0.3, 1.0);                      // the vision, 0.3 m away and consistent
+        if (fabsf(h.e.pos[1] - 0.3f) < 0.06f && fabsf(h.e.vel[1]) < 0.25f) {
+            *tRec = t + (h.us - us0) * 1e-6 - t;
+        }
+    }
+    *vy = h.e.vel[1];
+    *impacts = h.e.impacts;
+}
+
+static void testImpact(void)
+{
+    double tOn, vOn, tOff, vOff, tNo, vNo;
+    int nOn, nOff, nNo;
+    impactRun(4.0f, true, &tOn, &vOn, &nOn);            // the detector on, the hop with its spike
+    impactRun(1e6f, true, &tOff, &vOff, &nOff);         // no detector: the old behaviour
+    impactRun(4.0f, false, &tNo, &vNo, &nNo);           // the detector on, no impact: the same vision stays refused
+    printf("impact: 0.3 m / wrong v: recovered at %.2f s with the detector (%d impacts), %s without it, %s with no impact\n", tOn, nOn,
+           tOff < 0 ? "not within 1.2 s" : "later", tNo < 0 ? "not (refused)" : "followed");
+    CHECK(nOn == 1 && tOn > 0 && tOn < 0.5, "impact: recovered at %g s (impacts %d)", tOn, nOn);
+    CHECK(tOff < 0 || tOff > tOn + 0.2, "without the detector it recovers at %g s", tOff);
+    CHECK(nNo == 0 && (tNo < 0 || tNo > 0.5), "no impact, no opening: recovered at %g s (impacts %d)", tNo, nNo);
+}
+
 /* ---------------------------------------------------------------- main */
 
 // later tests are added below
@@ -2072,6 +2120,7 @@ int main(void)
     testTiltAnchor();
     testLockout();
     testSlowTask();
+    testImpact();
     testDrag();
     testNees();
     testHygiene();

@@ -72,6 +72,8 @@
  *     tiltResetMax (15 deg). A divergence guard, not a tilt source.
  *   - separate gates: fixGate (xy, 2 dof) and fixGateZ; in strict mode z (and xy during a refused run) never fuses a fix
  *     more than refusedGateMaxXy (z: refusedGateMaxZ) away, whatever the sigma gate says: a consistent but wrong vision stays refused.
+ *   - impact detector (impactAcc): after an impact the xy (and z) velocity and xy position variances are opened, the strict
+ *     budget clock restarts and, for 0.5 s, the xy gate has no strict cap, no step check and no dp clamp (z keeps its cap).
  *   - the corrections injected by the decimated updates and by the fix stages are carried into the stored past
  *     (lazily: a quadratic in the entry's age, flushed every POS_EKF_HIST_FLUSH entries).
  */
@@ -145,6 +147,8 @@ typedef struct posEkfParams_s {
     uint8_t zuptDecim;
     float gyroZeroSigma;        // rad/s
     float levelSigma;           // rad
+    float impactAcc;            // m/s^2: | |f| - |f_slow| | beyond this (airborne, or 1 s after the ground flag) on two predicts in
+                                // a row, or beyond twice this on one, is an impact
     uint16_t tiltRefEvery;      // predicts between tilt anchors to Betaflight's attitude (0: off)
     float tiltRefSigma;         // rad, the anchor's noise (gate 5 sigma)
     float tiltResetMax;         // rad: a tilt difference beyond this resets the tilt to Betaflight's
@@ -225,6 +229,10 @@ typedef struct posEkf_s {
     bool dragPend;
     uint8_t dragWin;
     float tiltAccDt;
+    // impact detector: |f| against its 50 ms low-pass, the response is a work item
+    float fSlow;
+    bool fSlowValid, impactPend, impactArm;
+    uint32_t impactUs, lastGroundUs;
     float workCredit;          // work items owed: dt / POS_EKF_STEP_DT per predict, spent one per item
     bool tiltPend;
     float tiltUp[3];
@@ -252,6 +260,7 @@ typedef struct posEkf_s {
     float lastYawInnov;
     uint16_t tiltRefFused, tiltRefRejected, tiltResets;
     float tiltRefInnov[2];
+    uint16_t impacts;           // impacts detected (the horizontal channel is opened for 0.5 s after each)
     uint16_t dragFused, dragRejected;
     float dragInnov[2], dragNis;
     bool tiltInit;

@@ -192,16 +192,14 @@ static void covPredict(float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp)
 #pragma GCC unroll 9
     for (int r = 0; r < 9; r++) {
         applyF(&s, G[r], y, r < 3);
-        for (int c = (r / 3) * 3; c < 9; c++) {
+        // the upper triangle of row r, each entry also to its mirror (rows above wrote the lower part of this block)
+        for (int c = r; c < 9; c++) {
             P[r][c] = y[c];
+            P[c][r] = y[c];
         }
         for (int c = 9; c < POS_EKF_N; c++) {
             P[r][c] = G[r][c];
-        }
-    }
-    for (int r = 0; r < 9; r++) {
-        for (int c = r + 1; c < POS_EKF_N; c++) {
-            P[c][r] = P[r][c];
+            P[c][r] = G[r][c];
         }
     }
 }
@@ -563,21 +561,20 @@ static bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], cons
     const float i00 = s11 * id, i11 = s00 * id, i01 = -s01 * id;
     const float n0 = y[0] - hDot(H0, dx), n1 = y[1] - hDot(H1, dx);
     float K0[POS_EKF_N], K1[POS_EKF_N];
+    if (!freeze) {
 #pragma GCC unroll 15
-    for (int i = 0; i < POS_EKF_N; i++) {
-        K0[i] = h0[i] * i00 + h1[i] * i01;
-        K1[i] = h0[i] * i01 + h1[i] * i11;
-    }
-    if (freeze) {
         for (int i = 0; i < POS_EKF_N; i++) {
-            if ((freeze >> i) & 1u) {
-                K0[i] = K1[i] = 0.0f;
-            }
+            K0[i] = h0[i] * i00 + h1[i] * i01;
+            K1[i] = h0[i] * i01 + h1[i] * i11;
+            dx[i] += K0[i] * n0 + K1[i] * n1;
         }
-    }
-#pragma GCC unroll 15
-    for (int i = 0; i < POS_EKF_N; i++) {
-        dx[i] += K0[i] * n0 + K1[i] * n1;
+    } else {
+        for (int i = 0; i < POS_EKF_N; i++) {
+            const bool fr = (freeze >> i) & 1u;
+            K0[i] = fr ? 0.0f : h0[i] * i00 + h1[i] * i01;
+            K1[i] = fr ? 0.0f : h0[i] * i01 + h1[i] * i11;
+            dx[i] += K0[i] * n0 + K1[i] * n1;
+        }
     }
     for (int i = 0; i < POS_EKF_N; i++) {
         float *row = P + i * POS_EKF_N;
@@ -722,6 +719,7 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->zuptDecim = 5;
     p->gyroZeroSigma = 0.01f;
     p->levelSigma = 0.02f;
+    p->impactAcc = 4.0f;
     p->tiltRefEvery = 250;
     p->tiltRefSigma = 0.087f;
     p->tiltResetMax = 0.26f;
@@ -978,6 +976,30 @@ static void tiltRefItem(posEkf_t *e)
     e->tiltRefFused++;
 }
 
+// an impact (a hop, a landing, a collision): what the estimate knew of the velocity, and of where it is horizontally, is
+// doubted. The variances are opened, their correlations dropped, and the fix channels' budgets restart; for 0.5 s the
+// xy gate has no strict cap, step check or dp clamp (z keeps its absolute cap)
+static void impactItem(posEkf_t *e)
+{
+    e->impactPend = false;
+    for (int a = 0; a < 2; a++) {
+        e->P[IV + a][IV + a] = maxf(e->P[IV + a][IV + a], sq(0.5f));
+        e->P[IP + a][IP + a] = maxf(e->P[IP + a][IP + a], sq(0.15f));
+        e->P[IBA + a][IBA + a] = maxf(e->P[IBA + a][IBA + a], sq(0.1f));
+        zeroCross(e->P, IV + a);
+        zeroCross(e->P, IP + a);
+        zeroCross(e->P, IBA + a);
+    }
+    e->P[IV + 2][IV + 2] = maxf(e->P[IV + 2][IV + 2], sq(0.5f));
+    zeroCross(e->P, IV + 2);
+    posEkfChan_t *ch[2] = { &e->xy, &e->z };
+    for (int i = 0; i < 2; i++) {
+        ch[i]->lastFixCapUs = e->lastUs;
+        ch[i]->rejectRun = 0;
+        ch[i]->prevValid = false;
+    }
+}
+
 // on the ground: one of zero velocity x/y/z, zero rotation rate x/y/z, gravity direction x/y per window; the
 // rate and gravity ones only when disarmed and still
 static void groundItem(posEkf_t *e)
@@ -1106,6 +1128,12 @@ static void windowAccum(posEkf_t *e, const posEkfInput_t *in)
 
 // ------------------------------------------------------------------------------------------------ vision fixes
 
+// the 0.5 s after an impact: the horizontal channel's strict shaping is off
+static inline bool impactOpen(const posEkf_t *e)
+{
+    return e->impacts && (int32_t)(e->lastUs - e->impactUs) < 500000;
+}
+
 static float fixBudget(const posEkfParams_t *prm, float gateVel, float T)
 {
     return sq(prm->fixSigma) + sq(gateVel * T) + sq(0.5f * prm->gateAcc * T * T);
@@ -1226,8 +1254,9 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
     const float gap = clampf((int32_t)(captureUs - ch->lastFixCapUs) * 1e-6f, 0.0f, 2.0f);
     const bool first = !ch->initialised;
 
+    const bool opened = impactOpen(e);
     bool stepBad = false;
-    if (strict && ch->prevValid) {
+    if (strict && !opened && ch->prevValid) {
         const float dt = (int32_t)(captureUs - ch->prevCapUs) * 1e-6f;
         if (dt >= 0.0f && dt < 0.2f) {
             float d2 = 0.0f;
@@ -1296,7 +1325,7 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
         }
     }
     float rt[2] = { 1.0f, 1.0f };
-    if (strict) {
+    if (strict && !opened) {
         // the budget stops growing with the time since the last fused fix when a run of refusals begins, but then it
         // keeps growing at half rate with the run's length (a vision that disagrees consistently wins slowly), up to
         // refusedGateMaxXy / Z; a fix that fails the step check is refused whatever the budget
@@ -1401,10 +1430,10 @@ static inline float clampApplied(float *applied, float d, float lim)
     return out;
 }
 
-static void clampFix(const posEkfParams_t *prm, posEkfFixSlot_t *f, float dx[POS_EKF_N])
+static void clampFix(const posEkfParams_t *prm, posEkfFixSlot_t *f, float dx[POS_EKF_N], bool noDp)
 {
     for (int i = 0; i < 3; i++) {
-        if (dx[IP + i] != 0.0f && prm->dpFixMax > 0.0f) {
+        if (!noDp && dx[IP + i] != 0.0f && prm->dpFixMax > 0.0f) {
             dx[IP + i] = clampApplied(&f->dpApplied[i], dx[IP + i], prm->dpFixMax);
         }
         if (dx[IV + i] != 0.0f && prm->dvFixMax > 0.0f) {
@@ -1429,7 +1458,7 @@ static void fixPosScalar(posEkf_t *e, posEkfFixSlot_t *f, int axis, const float 
         scalarFuse(e, H, f->pos[axis] - pc[axis], Rd, 0.0f, 0, dx, NULL);
     }
     if (strict) {
-        clampFix(&e->p, f, dx);
+        clampFix(&e->p, f, dx, impactOpen(e));
     }
     applyCorrection(e, dx);
 }
@@ -1524,7 +1553,7 @@ static void fixStage(posEkf_t *e)
         const float y[2] = { f->pos[0] - pc[0], f->pos[1] - pc[1] };
         fuse2(e, &H[0], h[0], &H[1], h[1], y, Rd, 0, dx);
         if (e->strict && prm->gateVelXy > 0.0f) {
-            clampFix(prm, f, dx);
+            clampFix(prm, f, dx, impactOpen(e));
         }
         applyCorrection(e, dx);
         ch->rejectRun = 0;
@@ -1644,7 +1673,9 @@ static bool workItem(posEkf_t *e)
 {
     // the lazy history correction is flushed in a call of its own, before the fix stages when it is overdue
     const bool flushDue = e->histNew >= POS_EKF_HIST_FLUSH;
-    if (flushDue && (!e->fqCount || e->histNew >= POS_EKF_HIST_FLUSH + 8)) {
+    if (e->impactPend) {
+        impactItem(e);
+    } else if (flushDue && (!e->fqCount || e->histNew >= POS_EKF_HIST_FLUSH + 2)) {
         histFlush(e);
     } else if (e->fqCount) {
         fixStage(e);
@@ -1685,6 +1716,34 @@ void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
         f[i] = in->dVel[i] / dt - e->ba[i];
     }
     f[2] += off;
+    // the impact detector: |f| of this predict against its 50 ms low-pass, airborne or within 1 s of the ground flag
+    if (in->onGround) {
+        e->lastGroundUs = in->nowUs;
+    }
+    if (in->airborne || (int32_t)(in->nowUs - e->lastGroundUs) < 1000000) {
+        const float idt = 1.0f / dt;
+        const float fn = sqrtf(in->dVel[0] * in->dVel[0] + in->dVel[1] * in->dVel[1] + in->dVel[2] * in->dVel[2]) * idt;
+        if (!e->fSlowValid) {
+            e->fSlow = fn;
+            e->fSlowValid = true;
+        } else {
+            // (two predicts in a row, or one beyond twice the limit: the per-predict noise alone must not open the filter)
+            const float dev = fabsf(fn - e->fSlow);
+            if (prm->impactAcc > 0.0f && dev > prm->impactAcc) {
+                if ((e->impactArm || dev > 2.0f * prm->impactAcc) && (int32_t)(in->nowUs - e->impactUs) > 200000) {
+                    e->impacts++;
+                    e->impactUs = in->nowUs;
+                    e->impactPend = true;
+                }
+                e->impactArm = true;
+            } else {
+                e->impactArm = false;
+            }
+            e->fSlow += (fn - e->fSlow) * minf(1.0f, dt * 20.0f);
+        }
+    } else {
+        e->fSlowValid = false;
+    }
     qExp(phi, dq);
     qMul(e->q, dq, q1);
     {
