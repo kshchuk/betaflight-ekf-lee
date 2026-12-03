@@ -288,7 +288,7 @@ enum { SC_HOLD, SC_STEP, SC_YAW, SC_VISLOSS, SC_CMDLOSS, SC_STALL, SC_BLIND, SC_
 static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
 {
     const float dt = 0.002f;
-    unsigned seed = 11 + scenario;
+    unsigned seed = 11 + scenario + (getenv("POS_SEED") ? (unsigned)atoi(getenv("POS_SEED")) * 7919u : 0u);
     sim_t s;
     memset(&s, 0, sizeof(s));
     s.p[2] = scenario == SC_TAKEOFF ? 0.0f : 0.5f;     // (SC_TAKEOFF: on the floor, throttle stick down, a height at 2 s)
@@ -317,7 +317,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     posLoopCoreInit(&pc, &pp);
     memset(log, 0, sizeof(*log));
 #ifdef TEST_EKF
-    unsigned seedE = 7777 + (unsigned)scenario;     // the EKF's sensor noise has its own stream: the KF runs are unchanged
+    unsigned seedE = 7777 + (unsigned)scenario + (getenv("POS_SEED") ? (unsigned)atoi(getenv("POS_SEED")) * 104729u : 0u);     // the EKF's sensor noise has its own stream: the KF runs are unchanged
     const float gyroBias[3] = { 0.004f, -0.003f, 0.002f };      // rad/s
     float eDTheta[3] = { 0, 0, 0 }, eDVel[3] = { 0, 0, 0 };
     int eN = 0;
@@ -327,6 +327,9 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         ep.accThrK = ap.accThrK;                    // the offset model the vertical filter has too
         ep.accThrKnee = ap.accThrKnee;
         ep.fixTimeout = pp.fixTimeout;
+        if (getenv("POS_EKF_BIASMAX")) {
+            ep.accBiasMax = (float)atof(getenv("POS_EKF_BIASMAX"));
+        }
         if (getenv("POS_EKF_NODRAG")) {
             ep.dragOn = false;
         }
@@ -1198,6 +1201,31 @@ int main(int argc, char **argv)
         simRun(POS_ATT_RATE, SC_FAULT, &L, true);
         return 0;
     }
+#ifdef TEST_EKF
+    if (argc > 2 && !strcmp(argv[1], "-T")) {    // -T n [scenario]: n seeds of a scenario (real airframe), KF and EKF
+        const int n = atoi(argv[2]);
+        const int sc = argc > 3 ? atoi(argv[3]) : SC_TAKEOFF;
+        for (int m = 0; m < 2; m++) {
+            int bad = 0;
+            for (int k = 0; k < n; k++) {
+                char b[16];
+                snprintf(b, sizeof(b), "%d", k);
+                setenv("POS_SEED", b, 1);
+                ekfMode = m == 1;
+                plant = PLANT_REAL;
+                simLog_t L;
+                simRun(POS_ATT_RATE, sc, &L, false);
+                const bool ok = sc == SC_TAKEOFF ? (L.altFs == 0 && L.altState == ALT_STATE_FLY && L.zTrueMax < 0.75f)
+                                                 : (L.altFs == 0 && L.maxE < 0.05f);
+                bad += ok ? 0 : 1;
+                printf("%s seed %2d: highest %.3f, 0.45 m after %.2f s, alt state %d failsafe 0x%02x guard %d %s\n", m ? "EKF" : "KF ", k,
+                       L.zTrueMax, L.maxE, L.altState, L.altFs, L.guard, ok ? "" : "FAIL");
+            }
+            printf("%s: %d of %d failed\n", m ? "EKF" : "KF", bad, n);
+        }
+        return 0;
+    }
+#endif
     if (argc > 2 && !strcmp(argv[1], "-v")) {
         simLog_t L;
         if (getenv("POS_REAL")) {
