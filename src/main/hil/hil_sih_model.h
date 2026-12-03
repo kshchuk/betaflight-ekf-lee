@@ -35,7 +35,7 @@
  * Equations (documented with the CLI settings in hil_sih.c and HIL_STATE_SPEC.md):
  *   n_cmd = u * vcell / vRefCell        u: ESC throttle 0..1, vcell: battery terminal voltage per cell
  *   n    += (n_cmd - n) * min(dt / tau, 1)               (tau = motorTauUp or motorTauDown)
- *   T     = thrustMax * n^2                               (thrust along +z body; reversed rotors push less, along -z)
+ *   T     = thrustMax * n^thrustExpo                      (thrust along +z body; reversed rotors push less, along -z)
  *   Q     = torqueRatio * |T|, yaw reaction -spin * Q     (+ rotor inertia reaction, optional)
  *   F     = R (0, 0, sum T) - m dragLin (v - wind) + contacts + external
  *   tau   = (sum y T, -sum x T, yaw) - dragRot w + contacts + external
@@ -54,7 +54,8 @@ typedef struct hilSihModelParams_s {
     float mass;                 // kg
     float inertia[3];           // kg m^2, principal axes of the FLU body
     float arm;                  // m, centre to motor; motors at (+-arm/sqrt2, +-arm/sqrt2)
-    float thrustMax;            // N, one rotor at full output with the cell at vRefCell: T = thrustMax * n^2
+    float thrustMax;            // N, one rotor at full output with the cell at vRefCell: T = thrustMax * n^thrustExpo
+    float thrustExpo;           // 2 for an ideal prop at a speed proportional to the command
     float torqueRatio;          // m, rotor drag torque per newton of thrust
     float motorTauUp;           // s, first-order rotor response when speeding up
     float motorTauDown;         // s, ... when slowing down

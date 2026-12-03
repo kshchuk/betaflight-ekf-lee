@@ -1923,6 +1923,7 @@ const clivalue_t valueTable[] = {
     { "hil_vtx_pit",            VAR_UINT8  | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, vtxPit) },
     { "hil_acc_thr_k",          VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 3000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, accThrK) },
     { "hil_acc_thr_knee",       VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, accThrKnee) },
+    { "hil_thrust_expo",        VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 10, 30 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, thrustExpo) },
 #endif
 };
 

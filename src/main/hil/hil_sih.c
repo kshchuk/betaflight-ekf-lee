@@ -104,15 +104,21 @@
 #define HIL_VTX_PIT_ATTEMPTS    5
 #define HIL_VIB_REF_RPM         30000.0f
 
-PG_REGISTER_WITH_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig, PG_HIL_SIH_CONFIG, 1);
+// version 2: the real airframe's thrust curve, motor lag and accelerometer offset (blackbox of the first real SE(3)
+// flights, 20261203_se3_real btfl_001/002) as the defaults
+PG_REGISTER_WITH_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig, PG_HIL_SIH_CONFIG, 2);
 
 PG_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig,
     .massMg = 29000,
     .armUm = 37500,
     .inertia = { 12000, 12000, 20000 },
-    .thrustMaxMn = 455,
+    // the Meteor75 Pro's blackbox (2 kHz, eRPM, 20261203): acc z follows eRPM^2 within 14 ms, eRPM trails the motor
+    // command by 51-60 ms, and the thrust gain at hover is 34-43 m/s^2 per unit of motor command, ~0.7x what an
+    // n^2 rotor hovering at the same command gives (eRPM ~ cmd^0.75): thrust ~ n^1.4, 261 mN keeps the hover
+    .thrustMaxMn = 261,
+    .thrustExpo = 14,
     .torqueRatioUm = 6000,
-    .motorTauUs = 20000,
+    .motorTauUs = 55000,
     .motorTauDownUs = 0,
     .dragLin = 500,
     .dragRot = 20,
@@ -140,8 +146,8 @@ PG_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig,
     .startYCm = 0,
     .startYawDeg = 0,
     .vtxPit = 1,
-    .accThrK = 0,
-    .accThrKnee = 310,
+    .accThrK = 720,             // the same blackbox: 9.33 m/s^2 in a quiet hover at motor 0.356 (-7.1 per unit over 0.29)
+    .accThrKnee = 290,
 );
 
 typedef struct {
@@ -264,6 +270,7 @@ static void paramsFromConfig(hilSihModelParams_t *p, const hilSihConfig_t *c)
         p->inertia[k] = c->inertia[k] * 1e-9f;
     }
     p->thrustMax = c->thrustMaxMn * 1e-3f;
+    p->thrustExpo = c->thrustExpo ? c->thrustExpo * 0.1f : 2.0f;
     p->torqueRatio = c->torqueRatioUm * 1e-6f;
     p->motorTauUp = c->motorTauUs * 1e-6f;
     p->motorTauDown = (c->motorTauDownUs ? c->motorTauDownUs : c->motorTauUs) * 1e-6f;

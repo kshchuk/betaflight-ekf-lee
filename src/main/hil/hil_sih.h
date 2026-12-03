@@ -76,6 +76,7 @@ typedef struct hilSihConfig_s {
     uint16_t accThrK;               // hil_acc_thr_k: 0.01 m/s^2 the accelerometer reads low along body z per unit of
                                     // mean motor command above hil_acc_thr_knee (the real Meteor75: about 720)
     uint16_t accThrKnee;            // hil_acc_thr_knee: 0.001 motor command
+    uint8_t thrustExpo;             // hil_thrust_expo: 0.1, a rotor's thrust ~ n^expo (20: the ideal prop, n^2)
 } hilSihConfig_t;
 
 PG_DECLARE(hilSihConfig_t, hilSihConfig);

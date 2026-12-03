@@ -114,6 +114,7 @@ void hilSihModelDefaults(hilSihModelParams_t *p)
     p->inertia[2] = 2.0e-5f;
     p->arm = 0.0375f;
     p->thrustMax = 0.455f;
+    p->thrustExpo = 2.0f;
     p->torqueRatio = 0.006f;
     p->motorTauUp = 0.020f;
     p->motorTauDown = 0.020f;
@@ -239,7 +240,7 @@ static void modelSubStep(hilSihModelState_t *s, const hilSihModelParams_t *p, co
         }
 
         const float scale = clampf(in->thrustScale[i], 0.0f, 1.0f);
-        const float n2 = s->out[i] * s->out[i];
+        const float n2 = p->thrustExpo == 2.0f ? s->out[i] * s->out[i] : powf(s->out[i], p->thrustExpo);
         float thrust = scale * p->thrustMax * n2 * ge;
         float spin = p->propsOut ? -spinPropsIn[i] : spinPropsIn[i];
         if (s->reversed[i]) {
