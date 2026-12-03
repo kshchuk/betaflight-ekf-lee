@@ -63,6 +63,8 @@ typedef struct posEkfLinkIn_s {
     float dVel[3];          // m/s, body FLU: specific force integral over dt
     float rpm;              // mean motor rpm, 0 = unknown
     bool armed;
+    bool upValid;           // upBody is Betaflight's attitude (anchors the EKF's tilt, yaw-free)
+    float upBody[3];        // Betaflight's earth-up unit vector in the body FLU frame: rMat's third row
 } posEkfLinkIn_t;
 
 typedef struct posEkfLink_s {

@@ -256,6 +256,10 @@ void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *in, posEkfInpu
         u->dVel[i] = in->dVel[i];
     }
     u->rpm = in->rpm;
+    u->upValid = in->upValid;
+    for (int i = 0; i < 3; i++) {
+        u->upBody[i] = in->upBody[i];
+    }
     // on the floor: disarmed, waiting (GROUND), spooling up (TAKEOFF until the lift-off), or not engaged and idle
     // with the accelerometer reading 1 g (the vertical channel's own idleOnFloor)
     const bool idle = a->state == ALT_STATE_OFF && a->thrLag < 0.3f * a->hover.thr && fabsf(a->accCorr) < 2.0f;

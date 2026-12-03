@@ -213,7 +213,10 @@ void posEkfTask(timeUs_t currentTimeUs)
         rpm = getDshotRpmAverage();
     }
 #endif
-    posEkfLinkIn_t in = { .dt = dt, .nowUs = currentTimeUs, .rpm = rpm, .armed = ARMING_FLAG(ARMED) };
+    // Betaflight's attitude anchors the EKF's tilt weakly (5 deg, reset at 15 deg): its earth-up in the body, rMat's third
+    // row, while the quad is upright (and the attitude established)
+    posEkfLinkIn_t in = { .dt = dt, .nowUs = currentTimeUs, .rpm = rpm, .armed = ARMING_FLAG(ARMED), .upValid = isUpright(),
+                          .upBody = { rMat[2][0], rMat[2][1], rMat[2][2] } };
     float w[3], f[3];
     posEkfFromBetaflight(gyroLast, accLast, w, f);
     for (int i = 0; i < 3; i++) {
