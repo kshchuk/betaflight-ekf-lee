@@ -65,6 +65,14 @@ typedef struct posEkfLinkIn_s {
     bool armed;
 } posEkfLinkIn_t;
 
+typedef struct posEkfLinkFix_s {
+    float pos[3];
+    float yaw, sigma;
+    uint32_t captureUs;
+    uint8_t mask;           // POS_EKF_FIX_XY | POS_EKF_FIX_Z
+    bool hasYaw;
+} posEkfLinkFix_t;
+
 typedef struct posEkfLink_s {
     posEkf_t ekf;
     altLoopCore_t *alt;
@@ -82,10 +90,16 @@ typedef struct posEkfLink_s {
     uint16_t zFusedSeen;
     bool batch;             // inside posLoopCoreFix: the height's pre-check only notes that z may go along
     bool zPass;
+    // fixes wait here for the EKF task's next step (a fix costs about as much as a PID period: never inside the serial
+    // task); the capture time stays the fix's own
+    posEkfLinkFix_t q[4];
+    uint8_t qn;
+    uint16_t qDropped;      // fixes that found the queue full (the oldest went)
     uint32_t writes;        // loop writes carried into the EKF
     uint32_t lastStepUs;
 } posEkfLink_t;
 
+// Fixes are queued and fused by posEkfLinkStep after its predict (at that step's time).
 // Takes over the estimator of both loops (alt and pos set up with their init functions, pos may be NULL).
 void posEkfLinkInit(posEkfLink_t *l, const posEkfParams_t *p, altLoopCore_t *alt, posLoopCore_t *pos);
 // One EKF period: the loops' writes, predict (with the ground and drag updates), mirror.
