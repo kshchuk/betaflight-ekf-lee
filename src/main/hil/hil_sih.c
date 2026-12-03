@@ -112,11 +112,13 @@ PG_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig,
     .massMg = 29000,
     .armUm = 37500,
     .inertia = { 12000, 12000, 20000 },
-    // the Meteor75 Pro's blackbox (2 kHz, eRPM, 20261203): acc z follows eRPM^2 within 14 ms, eRPM trails the motor
-    // command by 51-60 ms, and the thrust gain at hover is 34-43 m/s^2 per unit of motor command, ~0.7x what an
-    // n^2 rotor hovering at the same command gives (eRPM ~ cmd^0.75): thrust ~ n^1.4, 261 mN keeps the hover
-    .thrustMaxMn = 261,
-    .thrustExpo = 14,
+    // the Meteor75 Pro's blackbox (2 kHz, eRPM, 20261203): acc z follows eRPM^2 within 14 ms and eRPM trails the
+    // motor command by 51-60 ms. Its thrust gain at hover, 34-43 m/s^2 per unit of motor command, is ~0.7x this n^2
+    // model's (eRPM ~ cmd^0.75 there); hil_thrust_expo 14 with hil_thrust_max_mn ~260 gives it at the same hover
+    // voltage, but with the hover moving with the cell the take-off (hover guess 0.40) then overshoots: the
+    // default keeps n^2, a harder plant than the real one
+    .thrustMaxMn = 455,
+    .thrustExpo = 20,
     .torqueRatioUm = 6000,
     .motorTauUs = 55000,
     .motorTauDownUs = 0,
