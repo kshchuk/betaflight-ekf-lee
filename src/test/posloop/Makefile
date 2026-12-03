@@ -6,11 +6,16 @@ SRC     := test_pos_loop.c $(MAIN)/flight/pos_loop_core.c $(MAIN)/flight/alt_loo
 HDR     := $(MAIN)/flight/pos_loop_core.h $(MAIN)/flight/alt_loop_core.h fdcl_vectors.h
 CFLAGS  := -std=gnu17 -O2 -Wall -Wextra -Wshadow -Wpedantic -Werror -I$(MAIN) -I.
 
+EKFSRC  := $(SRC) $(MAIN)/flight/pos_ekf_link.c $(MAIN)/flight/pos_ekf_core.c
+EKFHDR  := $(HDR) $(MAIN)/flight/pos_ekf_link.h $(MAIN)/flight/pos_ekf_core.h
+
 .PHONY: test clean
 
-test: test_pos_loop test_pos_loop_fastmath
+test: test_pos_loop test_pos_loop_fastmath test_pos_loop_ekf test_pos_loop_ekf_fastmath
 	./test_pos_loop
 	./test_pos_loop_fastmath
+	./test_pos_loop_ekf
+	./test_pos_loop_ekf_fastmath
 
 test_pos_loop: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $(SRC) -lm
@@ -19,5 +24,12 @@ test_pos_loop: $(SRC) $(HDR)
 test_pos_loop_fastmath: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) -ffast-math -o $@ $(SRC) -lm
 
+# pos_loop_est = EKF: the same closed loop with the error-state EKF as the estimator (pos_ekf_link, pos_ekf_core)
+test_pos_loop_ekf: $(EKFSRC) $(EKFHDR)
+	$(CC) $(CFLAGS) -DTEST_EKF -o $@ $(EKFSRC) -lm
+
+test_pos_loop_ekf_fastmath: $(EKFSRC) $(EKFHDR)
+	$(CC) $(CFLAGS) -DTEST_EKF -ffast-math -o $@ $(EKFSRC) -lm
+
 clean:
-	rm -f test_pos_loop test_pos_loop_fastmath
+	rm -f test_pos_loop test_pos_loop_fastmath test_pos_loop_ekf test_pos_loop_ekf_fastmath

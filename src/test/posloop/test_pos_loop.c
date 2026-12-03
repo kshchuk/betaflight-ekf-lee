@@ -17,6 +17,10 @@
 
 #include "flight/pos_loop_core.h"
 
+#ifdef TEST_EKF
+#include "flight/pos_ekf_link.h"
+#endif
+
 #include "fdcl_vectors.h"
 
 static int checks, failures;
@@ -213,7 +217,18 @@ typedef struct simLog_s {
     float zMin, zMax, thrMin, thrMax; int zCross; double sz, szz;
     float zTrueMax, zTrueMin, xyAway;   // SC_FAULT, after the fault: the true height's range, the farthest from the setpoint
     uint8_t altFs, guard, posMode, altState;
+    // the estimator against the truth (vision frame), t > 4 s: sums of squares (x, y, z; vx, vy, vz; tilt; yaw) and n
+    double estE2[8]; int estN;
 } simLog_t;
+
+#ifdef TEST_EKF
+// pos_loop_est = EKF in the closed loop (the TEST_EKF binary): the plant also gives the EKF its body rates and body
+// specific force (with the drag law, the accelerometer's throttle offset and noise, a gyro bias)
+static bool ekfMode;
+static int ekfEvery = 2;            // sim steps (2 ms) per EKF step: 2 = 250 Hz
+static posEkfLink_t ekfLink;
+static bool ekfMatched;             // the EKF's rotor-drag model set to the plant's (0.5 1/s, no offset)
+#endif
 
 // SC_FAULT: what the vision reports from simFault.t0 on (the 20261203 real flights' failures and the HIL presets')
 enum { F_ZIGZAG, F_SHIFT, F_REINIT, F_SIGN, F_SCALE, F_DRIFT, F_HIGH, F_COUNT };
@@ -301,6 +316,37 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     static posLoopCore_t pc;
     posLoopCoreInit(&pc, &pp);
     memset(log, 0, sizeof(*log));
+#ifdef TEST_EKF
+    unsigned seedE = 7777 + (unsigned)scenario;     // the EKF's sensor noise has its own stream: the KF runs are unchanged
+    const float gyroBias[3] = { 0.004f, -0.003f, 0.002f };      // rad/s
+    float eDTheta[3] = { 0, 0, 0 }, eDVel[3] = { 0, 0, 0 };
+    int eN = 0;
+    if (ekfMode) {
+        posEkfParams_t ep;
+        posEkfParamsDefaults(&ep);
+        ep.accThrK = ap.accThrK;                    // the offset model the vertical filter has too
+        ep.accThrKnee = ap.accThrKnee;
+        ep.fixTimeout = pp.fixTimeout;
+        if (getenv("POS_EKF_NODRAG")) {
+            ep.dragOn = false;
+        }
+        if (ekfMatched) {
+            ep.dragK[0] = ep.dragK[1] = s.drag;
+            ep.dragOff[0] = ep.dragOff[1] = 0.0f;
+        }
+        posEkfLinkInit(&ekfLink, &ep, &alt, &pc);
+        // boot: 0.5 s on the floor, disarmed, level: the EKF aligns its tilt (the quad is then "in the air" at once)
+        for (int k = 0; k < 125; k++) {
+            posEkfLinkIn_t in = { .dt = 0.004f, .nowUs = 500000u + (uint32_t)k * 4000u, .armed = false };
+            for (int a = 0; a < 3; a++) {
+                const float fb = 9.80665f * s.R[2][a] + 0.02f * nrand(&seedE);
+                in.dVel[a] = fb * in.dt;
+                in.dTheta[a] = (gyroBias[a] + 0.002f * nrand(&seedE)) * in.dt;
+            }
+            posEkfLinkStep(&ekfLink, &in);
+        }
+    }
+#endif
 
     // the vision frame: v = Rz(yawOff) world
     const float co = cosf(s.yawOff), so = sinf(s.yawOff);
@@ -437,6 +483,18 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         }
         // the blind estimate's velocity runs off (an attitude error after the brake): 0.6 m/s by the time the fixes return
         const float accBias = scenario == SC_REACQ && t > 11.7f && t < 12.0f ? 2.0f : 0.0f;
+#ifdef TEST_EKF
+        if (ekfMode && eN >= ekfEvery) {
+            posEkfLinkIn_t in = { .dt = eN * dt, .nowUs = now, .armed = true };
+            for (int a = 0; a < 3; a++) {
+                in.dTheta[a] = eDTheta[a];
+                in.dVel[a] = eDVel[a];
+                eDTheta[a] = eDVel[a] = 0.0f;
+            }
+            eN = 0;
+            posEkfLinkStep(&ekfLink, &in);
+        }
+#endif
         posLoopInput_t pin = { .dt = dt, .nowUs = now,
                                .accE = { sfW[0] + accBias, ce * sfW[1] - se * sfW[2] }, .stick = 0.0f,
                                .armed = true, .modeOk = true };
@@ -473,6 +531,24 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
             ratePrev[i] += (wCmd[i] - ratePrev[i]) * dt / (0.03f + dt);
             s.w[i] = ratePrev[i];
         }
+#ifdef TEST_EKF
+        if (ekfMode) {
+            // what the strapdown sensors read this step: the body rates (+ bias, noise) and the specific force in the
+            // body (the floor carries it on the floor), minus the accelerometer's throttle offset along z
+            const bool onFl = s.p[2] <= 0.0f && sfW[2] < 9.80665f;
+            const float sfE[3] = { onFl ? 0.0f : sfW[0] + accBias, onFl ? 0.0f : sfW[1], onFl ? 9.80665f : sfW[2] };
+            for (int a = 0; a < 3; a++) {
+                float fb = s.R[0][a] * sfE[0] + s.R[1][a] * sfE[1] + s.R[2][a] * sfE[2];
+                if (a == 2) {
+                    fb -= accLow;
+                }
+                fb += plant.accNoise * nrand(&seedE);
+                eDVel[a] += fb * dt;
+                eDTheta[a] += (s.w[a] + gyroBias[a] + 0.002f * nrand(&seedE)) * dt;
+            }
+            eN++;
+        }
+#endif
         rotate(s.R, s.w, dt);
         thrQ[n % 128] = thrCmd;
         const float thrIn = thrQ[(n - delaySteps + 128 * 1000) % 128];
@@ -549,6 +625,28 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
             const float e = sqrtf((vx - sp.p[0]) * (vx - sp.p[0]) + (vy - sp.p[1]) * (vy - sp.p[1]));
             log->maxE = e > log->maxE ? e : log->maxE;
         }
+#ifdef TEST_EKF
+        if (t > 4.0f && !landed) {
+            // (s.R, s.v are this step's end state: the estimates were made from the step's start; the difference is a
+            // millimetre)
+            const float vvx = co * s.v[0] - so * s.v[1], vvy = so * s.v[0] + co * s.v[1];
+            const double d[6] = { pc.est[0].x[0] - vx, pc.est[1].x[0] - vy, alt.est.x[0] - s.p[2],
+                                  pc.est[0].x[1] - vvx, pc.est[1].x[1] - vvy, alt.est.x[1] - s.v[2] };
+            for (int i = 0; i < 6; i++) {
+                log->estE2[i] += d[i] * d[i];
+            }
+            if (ekfMode) {
+                float Re[3][3];
+                posEkfRotation(&ekfLink.ekf, Re);
+                const float dd = Re[2][0] * s.R[2][0] + Re[2][1] * s.R[2][1] + Re[2][2] * s.R[2][2];
+                const float te = acosf(fminf(1.0f, fmaxf(-1.0f, dd)));
+                const float ye = posLoopWrapPi(posEkfYaw(&ekfLink.ekf) - (atan2f(s.R[1][0], s.R[0][0]) + s.yawOff));
+                log->estE2[6] += (double)te * te;
+                log->estE2[7] += (double)ye * ye;
+            }
+            log->estN++;
+        }
+#endif
         holdX = vx; holdY = vy;
         (void)tAngle;
         if (verbose && (n % 500 == 0 || (getenv("POS_FINE") && t > atof(getenv("POS_FINE")) && t < atof(getenv("POS_FINE")) + 1.2f && n % 25 == 0))) {
@@ -556,6 +654,19 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
                    "run %d fu %d rej %d vzImu %5.2f dv %5.2f thr %.3f\n", t, pc.mode, alt.state, vx, vy, s.p[2], pc.est[0].x[0],
                    pc.est[1].x[0], alt.est.x[0], alt.est.x[1], alt.est.x[2], alt.failsafe, alt.guard, alt.est.rejectRun,
                    alt.est.fused, alt.est.rejected, alt.vzImu, alt.dvLeak, thrCmd);
+#ifdef TEST_EKF
+            if (ekfMode) {
+                float Re[3][3];
+                posEkfRotation(&ekfLink.ekf, Re);
+                const float dd = Re[2][0] * s.R[2][0] + Re[2][1] * s.R[2][1] + Re[2][2] * s.R[2][2];
+                printf("       ekf ba %6.3f %6.3f %6.3f bg %6.3f %6.3f %6.3f tilt err %.2f deg v %6.3f %6.3f %6.3f drag fused %u rej %u "
+                       "innov %5.2f %5.2f xyfus %u z %u rejz %u\n", ekfLink.ekf.ba[0], ekfLink.ekf.ba[1], ekfLink.ekf.ba[2],
+                       ekfLink.ekf.bg[0], ekfLink.ekf.bg[1], ekfLink.ekf.bg[2], acosf(fminf(1.0f, dd)) * 57.3f,
+                       ekfLink.ekf.vel[0], ekfLink.ekf.vel[1], ekfLink.ekf.vel[2], ekfLink.ekf.dragFused,
+                       ekfLink.ekf.dragRejected, ekfLink.ekf.dragInnov[0], ekfLink.ekf.dragInnov[1], ekfLink.ekf.xy.fused,
+                       ekfLink.ekf.z.fused, ekfLink.ekf.z.rejected);
+            }
+#endif
         }
     }
     const float yawV = posLoopWrapPi(atan2f(s.R[1][0], s.R[0][0]) + s.yawOff);
@@ -655,19 +766,20 @@ static void testClosedLoop(void)
 
 // bad vision fixes (the 20261203 real flights: ceiling, floor, sideways): the quad must never be driven into the
 // ceiling (2.21 m) or far across the room; it holds on, or lands. Real airframe, fixes dated right, hold at 0.5 m.
+static const struct { int kind; float amp; float zMax, xyMax; } C[] = {
+    { F_ZIGZAG, 0.15f, 0.80f, 0.40f },
+    { F_SHIFT, -0.5f, 0.80f, 0.40f },   // reads 0.5 m low: the old loop climbed 0.5 m
+    { F_SHIFT, 0.5f, 0.80f, 0.40f },
+    { F_REINIT, -0.6f, 0.80f, 0.50f },
+    { F_SIGN, 0.5f, 1.25f, 0.40f },     // reads lower as it climbs: the old loop ran away to the ceiling
+    { F_SCALE, 2.0f, 0.80f, 0.40f },
+    { F_DRIFT, -0.03f, 1.10f, 0.40f },  // not observable without a second height reference: 3 cm/s for 15 s
+    { F_HIGH, 2.6f, 2.00f, 0.40f },     // the estimate right, the setpoint over the 2.21 m ceiling
+    { F_DRIFT, 0.08f, 0.60f, 0.40f },   // reads higher and higher: down onto the floor, which must be noticed
+};
+
 static void testBadFixes(void)
 {
-    static const struct { int kind; float amp; float zMax, xyMax; } C[] = {
-        { F_ZIGZAG, 0.15f, 0.80f, 0.40f },
-        { F_SHIFT, -0.5f, 0.80f, 0.40f },   // reads 0.5 m low: the old loop climbed 0.5 m
-        { F_SHIFT, 0.5f, 0.80f, 0.40f },
-        { F_REINIT, -0.6f, 0.80f, 0.50f },
-        { F_SIGN, 0.5f, 1.25f, 0.40f },     // reads lower as it climbs: the old loop ran away to the ceiling
-        { F_SCALE, 2.0f, 0.80f, 0.40f },
-        { F_DRIFT, -0.03f, 1.10f, 0.40f },  // not observable without a second height reference: 3 cm/s for 15 s
-        { F_HIGH, 2.6f, 2.00f, 0.40f },     // the estimate right, the setpoint over the 2.21 m ceiling
-        { F_DRIFT, 0.08f, 0.60f, 0.40f },   // reads higher and higher: down onto the floor, which must be noticed
-    };
     plant = PLANT_REAL;
     for (unsigned i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
         simLog_t L;
@@ -699,9 +811,264 @@ static void holdSummary(const char *name, posLoopAtt_e att)
            fl);
 }
 
+#ifdef TEST_EKF
+
+/* ------------------------------------------------------------- EKF mode */
+
+// Betaflight's attitude update (imu.c imuMahonyAHRSupdate's integration and imuComputeRotationMatrix, formulas copied
+// without the feedback terms) driven by gyro rates in deg/s as the firmware reads them
+typedef struct { float w, x, y, z; } bfQuat_t;
+
+static void bfIntegrate(bfQuat_t *q, const float gyroDps[3], float dt)
+{
+    float gx = gyroDps[0] * 0.017453292519943295f * 0.5f * dt;
+    float gy = gyroDps[1] * 0.017453292519943295f * 0.5f * dt;
+    float gz = gyroDps[2] * 0.017453292519943295f * 0.5f * dt;
+    const bfQuat_t b = *q;
+    q->w += (-b.x * gx - b.y * gy - b.z * gz);
+    q->x += (+b.w * gx + b.y * gz - b.z * gy);
+    q->y += (+b.w * gy - b.x * gz + b.z * gx);
+    q->z += (+b.w * gz + b.x * gy - b.y * gx);
+    const float rn = 1.0f / sqrtf(q->w * q->w + q->x * q->x + q->y * q->y + q->z * q->z);
+    q->w *= rn; q->x *= rn; q->y *= rn; q->z *= rn;
+}
+
+static void bfRMat(const bfQuat_t *q, float r[3][3])
+{
+    const float ww = q->w * q->w, wx = q->w * q->x, wy = q->w * q->y, wz = q->w * q->z;
+    const float xx = q->x * q->x, xy = q->x * q->y, xz = q->x * q->z, yy = q->y * q->y, yz = q->y * q->z, zz = q->z * q->z;
+    (void)ww;
+    r[0][0] = 1.0f - 2.0f * yy - 2.0f * zz;  r[0][1] = 2.0f * (xy + -wz);  r[0][2] = 2.0f * (xz - -wy);
+    r[1][0] = 2.0f * (xy - -wz);  r[1][1] = 1.0f - 2.0f * xx - 2.0f * zz;  r[1][2] = 2.0f * (yz + -wx);
+    r[2][0] = 2.0f * (xz + -wy);  r[2][1] = 2.0f * (yz - -wx);  r[2][2] = 1.0f - 2.0f * xx - 2.0f * yy;
+}
+
+// The axis convention: the EKF, fed Betaflight's gyro and accelerometer through posEkfFromBetaflight(), keeps the
+// attitude Betaflight's own update keeps (rMat): tilt and heading follow through rolls, pitches and yaw turns of both
+// signs, and a flipped sign (negative control) would not. The accelerometer is what imu.c assumes: +g along z at rest
+// (its estimated gravity direction is rMat's third row).
+static void testEkfConvention(void)
+{
+    static const float seq[][4] = {     // gyro deg/s (x, y, z) and seconds
+        { 40, 0, 0, 1.0f }, { 0, 30, 0, 1.0f }, { 0, 0, 50, 1.5f }, { -30, 20, 0, 1.0f }, { 0, 0, -60, 1.0f },
+        { 15, -25, 35, 1.5f },
+    };
+    for (int flip = 0; flip < 2; flip++) {
+        posEkfParams_t ep;
+        posEkfParamsDefaults(&ep);
+        ep.dragOn = false;      // (the rotated body reads gravity on x and y: no rotor-drag pseudo-measurement here)
+        posEkfLinkIn_t in;
+        static posEkf_t e;
+        posEkfInit(&e, &ep);
+        bfQuat_t q = { 1, 0, 0, 0 };
+        const float q0[4] = { 1, 0, 0, 0 };
+        posEkfSetQuat(&e, q0);
+        float maxTilt = 0.0f, maxYaw = 0.0f;
+        uint32_t now = 1000000;
+        for (unsigned k = 0; k < sizeof(seq) / sizeof(seq[0]); k++) {
+            const int steps = (int)(seq[k][3] * 250.0f);
+            for (int n = 0; n < steps; n++) {
+                float dTheta[3] = { 0, 0, 0 }, dVel[3] = { 0, 0, 0 };
+                for (int sub = 0; sub < 4; sub++) {         // 1 kHz Betaflight, 250 Hz EKF
+                    float r[3][3];
+                    bfRMat(&q, r);
+                    float gyro[3] = { seq[k][0], seq[k][1], seq[k][2] };
+                    bfIntegrate(&q, gyro, 0.001f);
+                    // what the sensors read: the gyro and gravity along the body's view of up (imu.c: rMat's third row)
+                    float w[3], f[3];
+                    const float acc[3] = { 9.80665f * r[2][0], 9.80665f * r[2][1], 9.80665f * r[2][2] };
+                    posEkfFromBetaflight(gyro, acc, w, f);
+                    if (flip) {
+                        w[1] = -w[1];       // negative control: a wrong pitch sign
+                    }
+                    for (int a = 0; a < 3; a++) {
+                        dTheta[a] += w[a] * 0.001f;
+                        dVel[a] += f[a] * 0.001f;
+                    }
+                }
+                now += 4000;
+                posEkfInput_t u;
+                memset(&u, 0, sizeof(u));
+                u.dt = 0.004f; u.nowUs = now; u.throttle = 0.3f; u.airborne = true;
+                memcpy(u.dTheta, dTheta, sizeof(dTheta));
+                memcpy(u.dVel, dVel, sizeof(dVel));
+                posEkfPredict(&e, &u);
+            }
+            float r[3][3];
+            bfRMat(&q, r);
+            const float tilt = posEkfTiltDiff(&e, r);
+            const float yaw = posLoopWrapPi(posEkfYaw(&e) - atan2f(r[1][0], r[0][0]));
+            maxTilt = fmaxf(maxTilt, tilt);
+            maxYaw = fmaxf(maxYaw, fabsf(yaw));
+        }
+        if (!flip) {
+            printf("EKF axis convention vs imu.c's attitude through 6 rotation segments: tilt difference max %.3f deg, "
+                   "heading difference max %.3f deg\n", maxTilt * 57.3f, maxYaw * 57.3f);
+            CHECK(maxTilt < 0.6f / 57.3f && maxYaw < 1.0f / 57.3f, "the EKF follows Betaflight's attitude");
+        } else {
+            printf("  negative control (pitch sign flipped): tilt difference max %.1f deg\n", maxTilt * 57.3f);
+            CHECK(maxTilt > 5.0f / 57.3f, "a flipped sign shows in the check");
+        }
+        (void)in;
+    }
+}
+
+// the mirror and the write-backs
+static void testEkfLink(void)
+{
+    altLoopParams_t ap;
+    altLoopParamsDefaults(&ap);
+    static altLoopCore_t alt;
+    altLoopCoreInit(&alt, &ap);
+    posLoopParams_t pp;
+    posLoopParamsDefaults(&pp);
+    static posLoopCore_t pc;
+    posLoopCoreInit(&pc, &pp);
+    static posEkfLink_t L;
+    posEkfParams_t ep;
+    posEkfParamsDefaults(&ep);
+    posEkfLinkInit(&L, &ep, &alt, &pc);
+    uint32_t now = 1000000;
+    // 1 s on the floor to align, then fixes
+    for (int k = 0; k < 250; k++) {
+        posEkfLinkIn_t in = { .dt = 0.004f, .nowUs = now += 4000, .armed = false };
+        in.dVel[2] = 9.80665f * in.dt;
+        posEkfLinkStep(&L, &in);
+    }
+    const float pos[3] = { 0.3f, -0.2f, 0.5f };
+    for (int k = 0; k < 6; k++) {
+        posEkfLinkIn_t in = { .dt = 0.004f, .nowUs = now += 4000, .armed = true };
+        in.dVel[2] = 9.80665f * in.dt;
+        posEkfLinkStep(&L, &in);
+        if (k % 2 == 0) {
+            posLoopCoreFix(&pc, &alt, pos, true, 0.4f, now - 8000, 0.0f, now);
+        }
+    }
+    CHECK(L.ekf.xy.initialised && L.ekf.z.initialised && alt.est.initialised && pc.est[0].initialised,
+          "the first fix initialises both channels and the mirrors");
+    CHECK(fabsf(pc.est[0].x[0] - 0.3f) < 0.02f && fabsf(pc.est[1].x[0] + 0.2f) < 0.02f && fabsf(alt.est.x[0] - 0.5f) < 0.02f,
+          "the mirror holds the fix's position");
+    CHECK(pc.settle[0] >= 3 && pc.yawInit && fabsf(posLoopWrapPi(pc.extYaw - 0.4f)) < 0.2f, "settle counts and heading mirrored");
+    // the mirror is the EKF's: bias along the vertical, variances
+    CHECK(fabsf(alt.est.x[2] - posEkfBiasUp(&L.ekf)) < 1e-6f && fabsf(alt.est.P[1][1] - L.ekf.P[5][5]) < 1e-9f &&
+          fabsf(pc.est[1].P[1][1] - L.ekf.P[4][4]) < 1e-9f, "mirrored bias and variances are the EKF's");
+    // the loops' writes (guard trip: climb rate and bias; lift-off: height, climb rate, variances) reach the EKF
+    const float vz0 = L.ekf.vel[2], z0 = L.ekf.pos[2], b0 = posEkfBiasUp(&L.ekf);
+    alt.est.x[1] += 0.3f;
+    alt.est.x[0] += 0.05f;
+    alt.est.x[2] += 0.2f;
+    alt.est.P[1][1] = 0.5f;
+    alt.est.P[2][2] = 0.4f;
+    posEkfLinkIn_t in = { .dt = 0.004f, .nowUs = now += 4000, .armed = true };
+    in.dVel[2] = 9.80665f * in.dt;
+    posEkfLinkStep(&L, &in);
+    printf("loop writes: vz %+.3f -> %+.3f, z %+.3f -> %+.3f, up-bias %+.3f -> %+.3f, Pvv %.3f, Pbias %.3f (writes %u)\n",
+           vz0, L.ekf.vel[2], z0, L.ekf.pos[2], b0, posEkfBiasUp(&L.ekf), L.ekf.P[5][5], alt.est.P[2][2],
+           (unsigned)L.writes);
+    CHECK(fabsf(L.ekf.vel[2] - vz0 - 0.3f) < 0.01f && fabsf(L.ekf.pos[2] - z0 - 0.05f) < 0.01f &&
+          fabsf(posEkfBiasUp(&L.ekf) - b0 - 0.2f) < 0.01f, "state writes reach the EKF");
+    CHECK(L.ekf.P[5][5] >= 0.49f && alt.est.P[2][2] >= 0.39f && L.writes == 2, "variance floors reach the EKF");
+    CHECK(fabsf(alt.est.x[1] - L.ekf.vel[2]) < 1e-6f, "and the mirror shows the EKF again");
+    // the vertical channel's own refusals (a height under the floor, in flight) count on the mirror's statistics and
+    // keep z out of the fix
+    alt.state = ALT_STATE_FLY;
+    alt.est.strict = true;
+    alt.zGround = 0.0f;
+    const uint16_t rej0 = alt.est.rejected;
+    const uint16_t zf0 = L.ekf.z.fused, xf0 = L.ekf.xy.fused;
+    const float under[3] = { 0.3f, -0.2f, -0.5f };
+    posLoopCoreFix(&pc, &alt, under, false, 0.0f, now - 8000, 0.0f, now);
+    CHECK(alt.est.rejected == rej0 + 1 && L.ekf.z.fused == zf0 && L.ekf.xy.fused == xf0 + 1 && alt.est.rejectRun >= 1,
+          "a refused height keeps z out, xy still fuses, the refusal is counted");
+}
+
+// closed loop numbers, KF against EKF: the same scenarios, the estimator's error against the truth
+// (m 0: KF, 1: EKF with the identified drag model, 2: EKF with the drag model set to the plant's)
+static void cmpRow(const char *name, int scenario, bool real)
+{
+    simLog_t L[3];
+    int fl[3];
+    for (int m = 0; m < 3; m++) {
+        ekfMode = m >= 1;
+        ekfMatched = m == 2;
+        plant = real ? PLANT_REAL : PLANT_IDEAL;
+        fl[m] = simRun(POS_ATT_RATE, scenario, &L[m], false);
+    }
+    ekfMode = false;
+    ekfMatched = false;
+    plant = PLANT_IDEAL;
+    static const char *const tag[3] = { "KF", "EKF", "EKF*" };
+    for (int m = 0; m < 3; m++) {
+        const double n = L[m].estN > 0 ? L[m].estN : 1;
+        const float rx = L[m].n ? sqrtf(L[m].sumE2[0] / L[m].n) : 0.0f, rz = L[m].n ? sqrtf(L[m].sumE2[2] / L[m].n) : 0.0f;
+        printf("  %-19s %-4s hold rms x %.4f z %.4f | est err rms xy %.4f z %.4f vxy %.4f vz %.4f", name, tag[m], rx, rz,
+               sqrt((L[m].estE2[0] + L[m].estE2[1]) / n), sqrt(L[m].estE2[2] / n),
+               sqrt((L[m].estE2[3] + L[m].estE2[4]) / n), sqrt(L[m].estE2[5] / n));
+        if (m) {
+            printf(" tilt %.3f deg yaw %.3f deg", sqrt(L[m].estE2[6] / n) * 57.3, sqrt(L[m].estE2[7] / n) * 57.3);
+        }
+        printf(" | max tilt %.1f deg, floor %d\n", L[m].maxTilt * 57.3f, fl[m]);
+    }
+}
+
+static void testEkfCompare(void)
+{
+    printf("KF against EKF (EKF*: drag model = the plant's), closed loop RATE, estimator error against the truth, t > 4 s "
+           "(xy: both axes together)\n");
+    cmpRow("ideal hold", SC_HOLD, false);
+    cmpRow("real airframe hold", SC_HOLD, true);
+    cmpRow("real 0.5 m step", SC_STEP, true);
+    cmpRow("real 180 deg yaw", SC_YAW, true);
+    cmpRow("real host stall", SC_STALL, true);
+    printf("KF against EKF, the other scenarios (real airframe): outcome\n");
+    static const struct { const char *name; int sc; } O[] = {
+        { "vision loss at 10 s", SC_VISLOSS }, { "host loss at 10 s", SC_CMDLOSS },
+        { "fixes lost + push", SC_BLIND }, { "one fix after 2 s blind", SC_REACQ },
+    };
+    for (unsigned i = 0; i < sizeof(O) / sizeof(O[0]); i++) {
+        simLog_t L[2];
+        int fl[2];
+        for (int m = 0; m < 2; m++) {
+            ekfMode = m == 1;
+            plant = PLANT_REAL;
+            fl[m] = simRun(POS_ATT_RATE, O[i].sc, &L[m], false);
+        }
+        printf("  %-23s KF: floor %d travel/xy %.3f m, tilt %.1f deg | EKF: floor %d travel/xy %.3f m, tilt %.1f deg\n",
+               O[i].name, fl[0], L[0].maxE, L[0].maxTilt * 57.3f, fl[1], L[1].maxE, L[1].maxTilt * 57.3f);
+    }
+    printf("KF against EKF, bad fixes (real airframe, hold at 0.5 m, from 10 s): true z range, farthest xy, floor, alt state, "
+           "failsafe, guard\n");
+    for (unsigned i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
+        simLog_t L[2];
+        int fl[2];
+        for (int m = 0; m < 2; m++) {
+            ekfMode = m == 1;
+            plant = PLANT_REAL;
+            simFault.kind = C[i].kind;
+            simFault.t0 = 10.0f;
+            simFault.amp = C[i].amp;
+            fl[m] = simRun(POS_ATT_RATE, SC_FAULT, &L[m], false);
+        }
+        printf("  %-6s %+5.2f  KF: z %.2f..%.2f xy %.2f fl %d st %d fs %02x g %d | EKF: z %.2f..%.2f xy %.2f fl %d st %d "
+               "fs %02x g %d\n", F_NAME[C[i].kind], C[i].amp, L[0].zTrueMin, L[0].zTrueMax, L[0].xyAway, fl[0],
+               L[0].altState, L[0].altFs, L[0].guard, L[1].zTrueMin, L[1].zTrueMax, L[1].xyAway, fl[1], L[1].altState,
+               L[1].altFs, L[1].guard);
+    }
+    ekfMode = false;
+    plant = PLANT_IDEAL;
+}
+
+#endif // TEST_EKF
+
 int main(int argc, char **argv)
 {
     plant = PLANT_IDEAL;
+#ifdef TEST_EKF
+    ekfMode = getenv("POS_EKF") != NULL;
+    if (getenv("POS_EKF_HZ")) {
+        ekfEvery = (int)(500.0 / atof(getenv("POS_EKF_HZ")) + 0.5);
+    }
+#endif
     if (argc > 1 && !strcmp(argv[1], "-p")) {
         // explore: -p [real] then name=value pairs (expo hover tau delay acck knee fwacck accnoise lat fixnoise T att)
         int a = 2, att = 0;
@@ -745,6 +1112,9 @@ int main(int argc, char **argv)
     }
     if (argc > 2 && !strcmp(argv[1], "-v")) {
         simLog_t L;
+        if (getenv("POS_REAL")) {
+            plant = PLANT_REAL;
+        }
         simRun((posLoopAtt_e)atoi(argv[2]), argc > 3 ? atoi(argv[3]) : SC_HOLD, &L, true);
         return 0;
     }
@@ -752,9 +1122,20 @@ int main(int argc, char **argv)
     testAngles();
     testLimits();
     testRateSigns();
+#ifdef TEST_EKF
+    printf("--- pos_loop_est = EKF ---\n");
+    testEkfConvention();
+    testEkfLink();
+    ekfMode = true;
+    printf("closed loop with the EKF as the estimator (the KF's pass criteria):\n");
+#endif
     testClosedLoop();
     testRealAirframe();
     testBadFixes();
+#ifdef TEST_EKF
+    ekfMode = false;
+    testEkfCompare();
+#endif
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

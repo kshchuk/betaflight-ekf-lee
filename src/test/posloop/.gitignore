@@ -1,2 +1,4 @@
 test_pos_loop
 test_pos_loop_fastmath
+test_pos_loop_ekf
+test_pos_loop_ekf_fastmath
