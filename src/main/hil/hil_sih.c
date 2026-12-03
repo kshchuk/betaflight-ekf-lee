@@ -112,15 +112,17 @@ PG_RESET_TEMPLATE(hilSihConfig_t, hilSihConfig,
     .massMg = 29000,
     .armUm = 37500,
     .inertia = { 12000, 12000, 20000 },
-    // the Meteor75 Pro's blackbox (2 kHz, eRPM, 20261203): acc z follows eRPM^2 within 14 ms and eRPM trails the
-    // motor command by 51-60 ms. Its thrust gain at hover, 34-43 m/s^2 per unit of motor command, is ~0.7x this n^2
-    // model's (eRPM ~ cmd^0.75 there); hil_thrust_expo 14 with hil_thrust_max_mn ~260 gives it at the same hover
-    // voltage, but with the hover moving with the cell the take-off (hover guess 0.40) then overshoots: the
-    // default keeps n^2, a harder plant than the real one
+    // the Meteor75 Pro's blackbox (2 kHz, eRPM, 20261203): acc z follows eRPM^2 within 14 ms and the collective
+    // eRPM trails the motor command by 51-60 ms. Its thrust gain at hover, 34-43 m/s^2 per unit of motor command,
+    // is ~0.7x this n^2 model's (eRPM ~ cmd^0.75 there); hil_thrust_expo 14 with hil_thrust_max_mn ~260 gives it
+    // at the same hover voltage, but the hover then moves with the cell and the take-off (hover guess 0.40)
+    // climbs into the ceiling. A 55 ms rotor lag makes Betaflight's yaw loop oscillate here (this model has no
+    // rotor reaction torque, which the real yaw has at once): the default keeps n^2 and 20 ms, a plant faster and
+    // stronger than the real one, and the measured lag lives in src/test/posloop's real airframe
     .thrustMaxMn = 455,
     .thrustExpo = 20,
     .torqueRatioUm = 6000,
-    .motorTauUs = 55000,
+    .motorTauUs = 20000,
     .motorTauDownUs = 0,
     .dragLin = 500,
     .dragRot = 20,
