@@ -53,6 +53,9 @@
 #define FUTURE_FIX_US           20000       // a fix captured later than this after "now" is refused
 #define LEVEL_RATE_MAX          0.2f        // rad/s, still enough for the ground alignment
 #define LEVEL_ACC_TOL           1.0f        // m/s^2, | |f| - g | at rest
+// the drag pseudo-measurement is a weak model of the horizontal specific force: it must not touch the vertical channel
+// (p_z, v_z, ba_z) or the gyro biases, whatever the horizontal innovation says (a collision, a gust, a glitch)
+#define DRAG_FREEZE             ((1u << 2) | (1u << 5) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14))
 
 _Static_assert((POS_EKF_HIST_LEN & (POS_EKF_HIST_LEN - 1)) == 0, "history length must be a power of two");
 
@@ -338,8 +341,10 @@ static inline void pHt(const float P[POS_EKF_N][POS_EKF_N], const hRow_t *H, flo
 // one scalar measurement y (innovation of the nominal state) with noise Rm: sequential Joseph update in its O(n^2)
 // form, P <- P - K h' - h K' + S K K'. The error estimate dx accumulates over a sequence of updates (the nominal state is
 // only corrected afterwards); the innovation seen by this one is y - H dx. gate2 > 0: refuse when it exceeds
-// gate2 S (nothing is changed then).
-static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float gate2, float dx[POS_EKF_N], float *nis)
+// gate2 S (nothing is changed then). freeze: bit i set leaves state i alone (Schmidt-consider: its gain is zero, the
+// covariance update stays the general form that is valid for any gain).
+static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float gate2, uint16_t freeze,
+                       float dx[POS_EKF_N], float *nis)
 {
     float h[POS_EKF_N], K[POS_EKF_N];
     pHt(e->P, H, h);
@@ -353,7 +358,7 @@ static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float ga
     }
     const float iS = 1.0f / S;
     for (int i = 0; i < POS_EKF_N; i++) {
-        K[i] = h[i] * iS;
+        K[i] = (freeze >> i) & 1u ? 0.0f : h[i] * iS;
         dx[i] += K[i] * inn;
     }
     for (int i = 0; i < POS_EKF_N; i++) {
@@ -472,6 +477,8 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->dragRpmRef = 25000.0f;
     p->dragSigma = 0.40f;
     p->dragGate = 5.0f;
+    p->dragInnovMax = 1.2f;
+    p->dragDvMax = 0.05f;
     p->dragDecim = 5;
     p->dragRateMax = 3.0f;
     p->dragOn = true;
@@ -602,11 +609,12 @@ static void dragUpdate(posEkf_t *e, float dx[POS_EKF_N])
         hAdd(&H, ITH + 1, -kD * (u[2] * v[0] - u[0] * v[2]));
         hAdd(&H, ITH + 2, -kD * (u[0] * v[1] - u[1] * v[0]));
         hAdd(&H, IBA + a, 1.0f);
-        float nis;
-        if (scalarFuse(e, &H, y, sq(prm->dragSigma), sq(prm->dragGate), dx, &nis)) {
-            e->dragFused++;
-        } else {
+        float nis = 0.0f;
+        if ((prm->dragInnovMax > 0.0f && fabsf(y) > prm->dragInnovMax) ||
+            !scalarFuse(e, &H, y, sq(prm->dragSigma), sq(prm->dragGate), DRAG_FREEZE, dx, &nis)) {
             e->dragRejected++;
+        } else {
+            e->dragFused++;
         }
         e->dragInnov[a] = y;
         e->dragNis = nis;
@@ -647,7 +655,7 @@ static void groundUpdate(posEkf_t *e, float dx[POS_EKF_N])
         }
         for (int i = 0; i < 2; i++) {
             zeroCross(e->P, ITH + i);
-            e->P[ITH + i][ITH + i] = sq(prm->levelSigma);
+            e->P[ITH + i][ITH + i] = sq(2.0f * prm->levelSigma);     // one window's noise is in it: the next ones refine
         }
         e->tiltInit = true;
     }
@@ -655,7 +663,7 @@ static void groundUpdate(posEkf_t *e, float dx[POS_EKF_N])
         hRow_t H;
         H.n = 0;
         hAdd(&H, IV + i, 1.0f);
-        scalarFuse(e, &H, -e->vel[i], sq(prm->zuptSigma), 0.0f, dx, NULL);
+        scalarFuse(e, &H, -e->vel[i], sq(prm->zuptSigma), 0.0f, 0, dx, NULL);
     }
     if (!still) {
         return;
@@ -664,7 +672,7 @@ static void groundUpdate(posEkf_t *e, float dx[POS_EKF_N])
         hRow_t H;
         H.n = 0;
         hAdd(&H, IBG + i, 1.0f);
-        scalarFuse(e, &H, wm[i] - e->bg[i], sq(prm->gyroZeroSigma), 0.0f, dx, NULL);
+        scalarFuse(e, &H, wm[i] - e->bg[i], sq(prm->gyroZeroSigma), 0.0f, 0, dx, NULL);
     }
     if (e->tiltInit) {
         const float k = GRAV / fn;
@@ -675,7 +683,7 @@ static void groundUpdate(posEkf_t *e, float dx[POS_EKF_N])
             hAdd(&H, ITH + 1, -GRAV * e->R[0][i]);
             hAdd(&H, IBA + i, 1.0f);
             const float y = fm[i] * k - (GRAV * e->R[2][i] + e->ba[i]);
-            scalarFuse(e, &H, y, sq(prm->levelSigma * GRAV), 0.0f, dx, NULL);
+            scalarFuse(e, &H, y, sq(prm->levelSigma * GRAV), 0.0f, 0, dx, NULL);
         }
     }
 }
@@ -714,6 +722,15 @@ static void decimated(posEkf_t *e, const posEkfInput_t *in)
         groundUpdate(e, dx);
     } else {
         dragUpdate(e, dx);
+        // one drag update moves the horizontal velocity and the bias by little
+        for (int a = 0; a < 2; a++) {
+            if (prm->dragDvMax > 0.0f) {
+                dx[IV + a] = clampf(dx[IV + a], -prm->dragDvMax, prm->dragDvMax);
+            }
+            if (prm->dbFixMax > 0.0f) {
+                dx[IBA + a] = clampf(dx[IBA + a], -prm->dbFixMax, prm->dbFixMax);
+            }
+        }
     }
     e->accCount = 0;
     bool any = false;
@@ -1085,7 +1102,7 @@ uint8_t posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool ha
     if (decXY == CH_FUSE) {
         for (int i = 0; i < 2; i++) {
             buildHpos(e, i, D, &H);
-            scalarFuse(e, &H, pos[i] - pc[i], Rd, 0.0f, dx, NULL);
+            scalarFuse(e, &H, pos[i] - pc[i], Rd, 0.0f, 0, dx, NULL);
         }
         e->xy.rejectRun = 0;
         e->xy.lastFixUs = nowUs;
@@ -1096,7 +1113,7 @@ uint8_t posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool ha
     }
     if (decZ == CH_FUSE) {
         buildHpos(e, 2, D, &H);
-        scalarFuse(e, &H, pos[2] - pc[2], Rd, 0.0f, dx, NULL);
+        scalarFuse(e, &H, pos[2] - pc[2], Rd, 0.0f, 0, dx, NULL);
         e->z.rejectRun = 0;
         e->z.lastFixUs = nowUs;
         e->z.lastFixCapUs = captureUs;
@@ -1107,7 +1124,7 @@ uint8_t posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool ha
     if (yawFuse) {
         buildHyaw(e, D, &H);
         const float Ry = sq(prm->yawSigma) + (prm->fixDelayNoise > 0.0f ? sq(prm->gyroNoise) * D : 0.0f);
-        if (scalarFuse(e, &H, yawInnov, Ry, sq(prm->fixGate), dx, NULL)) {
+        if (scalarFuse(e, &H, yawInnov, Ry, sq(prm->fixGate), 0, dx, NULL)) {
             e->yawRejectRun = 0;
             e->lastYawFixUs = nowUs;
             e->yawFused++;

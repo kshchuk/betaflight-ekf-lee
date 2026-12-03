@@ -98,6 +98,8 @@ typedef struct posEkfParams_s {
     float dragRpmRef;           // rpm
     float dragSigma;            // m/s^2 (at the decimated averaging)
     float dragGate;             // sigmas
+    float dragInnovMax;         // m/s^2: a drag innovation beyond this is refused whatever the sigmas say (0: off)
+    float dragDvMax;            // m/s: |dv_x|, |dv_y| one drag update may apply (0: no clamp); |dba| by dbFixMax
     uint8_t dragDecim;          // predicts per drag update
     float dragRateMax;          // rad/s: no drag update while turning faster
     bool dragOn;
