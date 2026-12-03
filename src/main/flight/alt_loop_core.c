@@ -39,6 +39,7 @@
 #define REJECT_RUN_RESET        8           // consecutive gated fixes that reset the height to the fix
 #define IMPACT_WINDOW_S         0.25f
 #define IMPACT_STILL_S          0.08f
+#define DV_LEAK_TAU             1.0f        // s: memory of the fixes' climb-rate corrections (ALT_GUARD_DISAGREE)
 
 static float sq(float x) { return x * x; }
 static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
@@ -68,7 +69,9 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->kiVz = 3.0f;
     p->vzMaxUp = 0.6f;
     p->vzMaxDown = 0.4f;
-    p->accMaxUp = 4.0f;
+    // climb authority: 2 m/s^2 (hover x 1.2). 4 let a wrong estimate (20261203_030646_fly, 29.2 s: under the floor
+    // after bad fixes) fly hover x 1.41 for 0.8 s, 1.4 m/s into the ceiling
+    p->accMaxUp = 2.0f;
     p->accMaxDown = 4.0f;
     p->thrMin = 0.15f;
     p->thrMax = 0.85f;
@@ -93,6 +96,23 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->cmdTimeout = 0.8f;           // a stalled host (0.2-0.4 s) plus a lost frame must not land it
     p->fixTimeout = 1.5f;
     p->cmdRecover = 2.0f;
+    p->gateVel = 0.05f;
+    p->gateAcc = 0.3f;
+    p->dvFixMax = 0.1f;             // 3 m/s^2 at 30 fixes/s: more than any real climb-rate error needs
+    p->dbFixMax = 0.02f;            // 0.6 m/s^2 per s at 30 fixes/s: a bias drifts slower; a zigzag must not whip it
+    p->biasSigmaMax = 0.3f;
+    p->reanchorMax = 0.15f;
+    p->reanchorSpread = 0.05f;
+    p->floorMargin = 0.2f;
+    p->ceiling = 0.0f;
+    p->ceilingMargin = 0.3f;
+    p->guardVz = 1.0f;              // the take-off's climb is 0.6 m/s at most
+    p->guardDv = 0.5f;
+    p->guardTau = 2.0f;
+    p->guardThrAcc = 1.0f;
+    p->guardLowDz = 0.15f;
+    p->guardTime = 0.5f;
+    p->blindLandMax = 6.0f;
 }
 
 /* ---------------------------------------------------------------- estimator */
@@ -146,6 +166,13 @@ void altLoopEstPredict(altLoopEst_t *e, const altLoopParams_t *p, float accUp, f
     const float off = maxf(0.0f, e->thrSlow - p->accThrKnee);
     e->P[2][2] += sq(p->accThrKSigma) * fabsf(off - e->offPrev);
     e->offPrev = off;
+    if (p->biasSigmaMax > 0.0f && e->P[2][2] > sq(p->biasSigmaMax)) {
+        // a throttle swing must not make the bias (and through it the climb rate) a free variable of the next fix
+        const float k = p->biasSigmaMax / sqrtf(e->P[2][2]);
+        e->P[2][2] = sq(p->biasSigmaMax);
+        e->P[0][2] *= k; e->P[2][0] *= k;
+        e->P[1][2] *= k; e->P[2][1] *= k;
+    }
 
     e->head = (e->head + 1) & HIST_MASK;
     e->histZ[e->head] = e->x[0];
@@ -218,6 +245,84 @@ static void estClampBias(altLoopEst_t *e, const altLoopParams_t *p)
     e->x[2] = clampf(e->x[2], -p->biasMax, p->biasMax);
 }
 
+// the error budget of the IMU's prediction T s after the last fused fix (altLoopParams_t gateVel)
+static float fixBudget(const altLoopParams_t *p, float T)
+{
+    return sq(p->fixSigma) + sq(p->gateVel * T) + sq(0.5f * p->gateAcc * T * T);
+}
+
+static void estRefuse(altLoopEst_t *e, float innov, float gap)
+{
+    if (e->rejectRun == 0) {
+        e->runMin = e->runMax = innov;
+        e->gapAtRun = gap;
+    } else {
+        e->runMin = minf(e->runMin, innov);
+        e->runMax = maxf(e->runMax, innov);
+    }
+    e->rejected++;
+    if (e->rejectRun < UINT8_MAX) {
+        e->rejectRun++;
+    }
+}
+
+// a fix at history entry j. On the ground (and for the first fix) as before: a gate on the filter's P, and a run of
+// refused fixes resets the axis to the fix. In flight (e->strict), the 20261203_030646 lessons: a VIO zigzag of 5-16 cm
+// per frame went through a gate on a P that throttle swings had inflated, whipped the bias between its limits and the
+// climb rate 2-3 m/s off the accelerometer's; a run of refused fixes would have moved the quad wherever the vision
+// said. So the gate's variance is capped by the IMU's error budget (fixBudget), which stops opening while fixes are
+// being refused (the vision is there and disagrees: no reason to believe it more); one fix moves the climb rate and
+// the bias by little; a run of refused fixes is a new position only when they agree and the step is small. Otherwise
+// they stay refused, the fixes time out and the loops brake and land without them.
+static bool estFix(altLoopEst_t *e, const altLoopParams_t *p, float z, int j, float R, uint32_t captureUs,
+                   uint32_t nowUs)
+{
+    const float innov = z - e->histZ[j];
+    e->lastInnov = innov;
+    e->lastRxUs = nowUs;
+    float dx[3] = { innov, 0.0f, 0.0f };
+    const bool strict = e->strict && e->initialised && p->gateVel > 0.0f;
+    const float gap = clampf((int32_t)(captureUs - e->lastFixCapUs) * 1e-6f, 0.0f, 2.0f);
+    bool reset = !e->initialised;
+    if (!reset && e->rejectRun >= REJECT_RUN_RESET) {
+        reset = !strict || (fabsf(innov) <= p->reanchorMax &&
+                            maxf(e->runMax, innov) - minf(e->runMin, innov) <= p->reanchorSpread);
+    }
+    if (reset) {
+        // first fix, or the fixes disagree with the filter for long: take the fix's position
+        estCorrect(e, dx, j);
+        e->P[0][0] = R;
+        e->P[0][1] = e->P[1][0] = 0.0f;
+        e->P[0][2] = e->P[2][0] = 0.0f;
+        e->initialised = true;
+        e->rejectRun = 0;
+        e->lastFixUs = nowUs;
+        e->lastFixCapUs = captureUs;
+        e->fused++;
+        return true;
+    }
+    float S = e->P[0][0] + R;
+    if (strict) {
+        S = minf(e->P[0][0], fixBudget(p, e->rejectRun ? e->gapAtRun : gap)) + R;
+    }
+    if (p->fixGate > 0.0f && sq(innov) > sq(p->fixGate) * S) {
+        estRefuse(e, innov, gap);
+        return false;
+    }
+    estUpdate(e, 0, innov, R, 0.0f, false, dx);
+    if (strict) {
+        dx[1] = clampf(dx[1], -p->dvFixMax, p->dvFixMax);
+        dx[2] = clampf(dx[2], -p->dbFixMax, p->dbFixMax);
+    }
+    estCorrect(e, dx, j);
+    estClampBias(e, p);
+    e->rejectRun = 0;
+    e->lastFixUs = nowUs;
+    e->lastFixCapUs = captureUs;
+    e->fused++;
+    return true;
+}
+
 static void estZupt(altLoopEst_t *e, const altLoopParams_t *p, bool freezeBias)
 {
     float dx[3];
@@ -286,7 +391,7 @@ static float controlVz(altLoopCore_t *c, float vzSp, float cosTilt, float dt)
     c->vzSp = vzSp;
     const float err = vzSp - c->est.x[1];
     const float accSp = p->kpVz * err + c->integ;
-    const float accSpC = clampf(accSp, -p->accMaxDown, p->accMaxUp);
+    const float accSpC = clampf(accSp, -p->accMaxDown, c->accUpCap);
     const float thr = thrustForAcc(c, accSpC, cosTilt);
     const float thrC = clampf(thr, p->thrMin, p->thrMax);
     const bool saturated = thrC != thr || accSpC != accSp;
@@ -295,7 +400,7 @@ static float controlVz(altLoopCore_t *c, float vzSp, float cosTilt, float dt)
     }
     // anti-windup: no integration further into a limit
     if (!(saturated && ((err > 0.0f) == (accSp > 0.0f)))) {
-        c->integ = clampf(c->integ + p->kiVz * err * dt, -p->accMaxDown, p->accMaxUp);
+        c->integ = clampf(c->integ + p->kiVz * err * dt, -p->accMaxDown, c->accUpCap);
     }
     return thrC;
 }
@@ -323,6 +428,7 @@ void altLoopCoreInit(altLoopCore_t *c, const altLoopParams_t *p)
     c->hover.var = sq(0.1f);
     c->hover.accVar = 5.0f;
     c->state = ALT_STATE_OFF;
+    c->accUpCap = p->accMaxUp;
 }
 
 void altLoopCoreCommand(altLoopCore_t *c, bool engage, bool land, float zRef, float vzFf, uint32_t nowUs)
@@ -362,32 +468,22 @@ bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, 
     } else {
         c->fixAbove = 0;
     }
-    const float innov = z - e->histZ[j];
-    e->lastInnov = innov;
-    float dx[3] = { innov, 0.0f, 0.0f };
-    if (!e->initialised || e->rejectRun >= REJECT_RUN_RESET) {
-        // first fix, or the fixes disagree with the filter for long: take the fix's height
-        estCorrect(e, dx, j);
-        e->P[0][0] = R;
-        e->P[0][1] = e->P[1][0] = 0.0f;
-        e->P[0][2] = e->P[2][0] = 0.0f;
-        e->initialised = true;
-        e->rejectRun = 0;
-        e->lastFixUs = nowUs;
-        e->fused++;
-        return true;
-    }
-    if (!estUpdate(e, 0, innov, R, p->fixGate, false, dx)) {
-        e->rejected++;
-        e->rejectRun++;
+    if (c->failsafe & ALT_FS_GUARD) {
+        e->rejected++;      // the estimate was caught out by the physics: the vision is not trusted again this flight
         return false;
     }
-    estCorrect(e, dx, j);
-    estClampBias(e, p);
-    e->rejectRun = 0;
-    e->lastFixUs = nowUs;
-    e->fused++;
-    return true;
+    if (e->strict && e->initialised) {
+        // a height the room does not have: the floor (as the camera saw it before the take-off) and the ceiling
+        const bool under = z < c->zGround - p->floorMargin;
+        const bool over = p->ceiling > 0.0f && z > c->zGround + p->ceiling + 0.1f;
+        if (under || over) {
+            e->lastRxUs = nowUs;
+            estRefuse(e, z - e->histZ[j], clampf((int32_t)(captureUs - e->lastFixCapUs) * 1e-6f, 0.0f, 2.0f));
+            e->runMin = -1e3f;  // never a re-anchor
+            return false;
+        }
+    }
+    return estFix(e, p, z, j, R, captureUs, nowUs);
 }
 
 bool altLoopCoreActive(const altLoopCore_t *c)
@@ -448,6 +544,76 @@ static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, float dt)
     return c->contactTime >= p->landTime;
 }
 
+// the estimate was caught out by the physics: land blind on the accelerometer's own climb rate, never trusting this
+// flight's vision again (ALT_FS_GUARD is latched: no recovery from the landing)
+static void guardTrip(altLoopCore_t *c, altLoopGuard_e why)
+{
+    c->failsafe |= ALT_FS_GUARD;
+    c->guard = why;
+    // the climb rate: never less than the accelerometer's, or than the estimate's without what the fixes did to it
+    // lately (a climb under-read is what flies into the ceiling; an over-read lands it sooner, in the blind band)
+    c->est.x[1] = maxf(c->est.x[1], maxf(c->est.x[1] + c->dvLeak, c->vzImu));
+    c->est.x[2] = c->biasSlow;
+    c->est.P[1][1] = maxf(c->est.P[1][1], sq(0.3f));
+}
+
+// the guards, in the air: the estimate against the accelerometer, the thrust and the room
+static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
+{
+    const altLoopParams_t *p = &c->p;
+    const altLoopEst_t *e = &c->est;
+    const bool air = c->state == ALT_STATE_FLY || c->state == ALT_STATE_LAND;
+    // the accelerometer's own climb rate: a leaky integral (its start and the bias error fade in guardTau); the bias
+    // of the last second (low-pass, held at a limit or after the trip): what the fixes did to it shows in dvLeak, and
+    // the blind landing after a trip starts from it
+    if (!(c->failsafe & ALT_FS_GUARD) && fabsf(e->x[2]) < 0.95f * p->biasMax) {
+        c->biasSlow += (e->x[2] - c->biasSlow) * dt / (DV_LEAK_TAU + dt);
+    }
+    c->airTime = air ? c->airTime + dt : 0.0f;
+    if (c->state == ALT_STATE_TAKEOFF) {
+        c->vzImu = c->vzFree;
+        c->dvLeak = 0.0f;
+    } else if (air && p->guardTau > 0.0f) {
+        // (with the estimate's bias: in flight the fixes move it slowly, dbFixMax)
+        const float a = in->accUp + altLoopAccOffset(p, c->thrLag) - e->x[2];
+        c->vzImu += (a - c->vzImu / p->guardTau) * dt;
+        // what the fixes did to the climb rate, directly and through the bias (against its last second's value),
+        // against the accelerometer
+        c->dvLeak += (a + e->x[2] - c->biasSlow) * dt - (e->x[1] - c->vzEstPrev) - c->dvLeak * dt / DV_LEAK_TAU;
+        if (c->airTime < 1.5f) {
+            c->dvLeak = 0.0f;       // the lift-off's corrections: the estimate converges on the fixes
+            c->biasSlow = e->x[2];
+        }
+    } else {
+        c->vzImu = c->dvLeak = 0.0f;
+    }
+    c->vzEstPrev = e->x[1];
+    c->est.strict = air && c->airTime > 1.0f;
+    // no climb thrust near the ceiling
+    const bool nearCeiling = p->ceiling > 0.0f && e->x[0] > c->zGround + p->ceiling - 2.0f * p->ceilingMargin;
+    c->accUpCap = nearCeiling ? 0.0f : p->accMaxUp;
+    if (!air || (c->failsafe & ALT_FS_GUARD) || c->airTime < 0.5f) {
+        c->pushTime = 0.0f;
+        return;
+    }
+    // climb thrust while the estimate says it is too low (landing: any): 20261203_030646 at 29.2 s flew hover x 1.41
+    // for 0.8 s on an estimate under the floor
+    const float aCmd = accForThrust(c, c->thrOut, in->cosTilt);
+    const bool low = c->state == ALT_STATE_LAND || c->cmdZRef - e->x[0] > p->guardLowDz;
+    c->pushTime = aCmd > p->guardThrAcc && low ? c->pushTime + dt : 0.0f;
+    if (p->guardVz > 0.0f && c->vzImu > p->guardVz) {
+        guardTrip(c, ALT_GUARD_CLIMB);
+    } else if (p->guardDv > 0.0f && fabsf(c->dvLeak) > p->guardDv) {
+        guardTrip(c, ALT_GUARD_DISAGREE);
+    } else if (p->guardTime > 0.0f && c->pushTime > p->guardTime) {
+        guardTrip(c, ALT_GUARD_PUSH);
+    } else if (e->x[0] < c->zGround - p->floorMargin) {
+        guardTrip(c, ALT_GUARD_FLOOR);
+    } else if (p->ceiling > 0.0f && e->x[0] > c->zGround + p->ceiling - p->ceilingMargin) {
+        guardTrip(c, ALT_GUARD_CEILING);
+    }
+}
+
 float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
 {
     const altLoopParams_t *p = &c->p;
@@ -501,11 +667,15 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         }
         if (!fixOk && airborne) {
             c->failsafe |= ALT_FS_FIX;      // (on the floor or spooling up a vision gap only stops the take-off)
+            if (e->strict && e->rejectRun >= REJECT_RUN_RESET && !(c->failsafe & ALT_FS_GUARD)) {
+                guardTrip(c, ALT_GUARD_VISION);     // refused, not gone: no recovery onto that vision
+            }
         }
         if (in->rxFailsafe) {
             c->failsafe |= ALT_FS_RX;
         }
     }
+    guards(c, in, dt);
 
     // zero climb rate while on the floor
     // zero climb rate while on the floor, through the take-off until the camera sees the lift-off; near hover
@@ -604,7 +774,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         if (c->extOn && (int32_t)(in->nowUs - c->extUs) < 20000) {
             // the position loop flies the thrust; the climb-rate loop follows it for a bumpless hand-back
             c->vzSp = vzSp;
-            c->thrOut = clampf(c->extThr, p->thrMin, p->thrMax);
+            c->thrOut = clampf(c->extThr, p->thrMin, minf(p->thrMax, thrustForAcc(c, c->accUpCap, in->cosTilt)));
             if (c->thrOut != c->extThr) {
                 c->flags |= ALT_FLAG_SATURATED;
             }
@@ -649,16 +819,21 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             break;
         }
         c->thrOut = controlVz(c, -p->landVz, in->cosTilt, dt);
-        if (!fixOk || (c->failsafe & ALT_FS_FIX)) {
+        const bool blind = !fixOk || (c->failsafe & (ALT_FS_FIX | ALT_FS_GUARD));
+        if (blind) {
             // blind: the climb rate is dead reckoning and drifts with the bias error. Keep the thrust in a band
             // under hover: the top closes from hover to blindThrMax over 3 s, so it always comes down (a good
             // estimate still lands at landVz), never faster than about 1.5 m/s^2
             c->blindTime += dt;
             const float k = 1.0f / maxf(in->cosTilt, 0.7f);
-            const float top = 1.0f - (1.0f - p->blindThrMax) * minf(1.0f, c->blindTime / 3.0f);
+            // (a guard's trip: the climb rate is suspect, the band's top under hover at once)
+            const float top = (c->failsafe & ALT_FS_GUARD) ? p->blindThrMax
+                                                           : 1.0f - (1.0f - p->blindThrMax) * minf(1.0f, c->blindTime / 3.0f);
             c->thrOut = clampf(c->thrOut, p->blindThrMin * c->hover.thr * k, top * c->hover.thr * k);
         }
-        if (touchdown(c, in->cosTilt, nearFloor, dt)) {
+        // blind, the touchdown detector has only a dead-reckoned climb rate and bias (20261203_030345: 6.6 s skidding
+        // on the floor at the band's top, the estimate 11 m under it); by blindLandMax the band has long brought it down
+        if (touchdown(c, in->cosTilt, nearFloor, dt) || (blind && c->blindTime > p->blindLandMax)) {
             c->touchdowns++;
             c->thrOut = 0.0f;
             if (c->failsafe) {
@@ -727,31 +902,7 @@ bool altLoopEstFuse(altLoopEst_t *e, const altLoopParams_t *p, float z, uint32_t
         return false;
     }
     e->lastFixDelay = (int32_t)(nowUs - captureUs) * 1e-6f;
-    const float innov = z - e->histZ[j];
-    e->lastInnov = innov;
-    float dx[3] = { innov, 0.0f, 0.0f };
-    if (!e->initialised || e->rejectRun >= REJECT_RUN_RESET) {
-        estCorrect(e, dx, j);
-        e->P[0][0] = R;
-        e->P[0][1] = e->P[1][0] = 0.0f;
-        e->P[0][2] = e->P[2][0] = 0.0f;
-        e->initialised = true;
-        e->rejectRun = 0;
-        e->lastFixUs = nowUs;
-        e->fused++;
-        return true;
-    }
-    if (!estUpdate(e, 0, innov, R, p->fixGate, false, dx)) {
-        e->rejected++;
-        e->rejectRun++;
-        return false;
-    }
-    estCorrect(e, dx, j);
-    estClampBias(e, p);
-    e->rejectRun = 0;
-    e->lastFixUs = nowUs;
-    e->fused++;
-    return true;
+    return estFix(e, p, z, j, R, captureUs, nowUs);
 }
 
 void altLoopEstZeroVelocity(altLoopEst_t *e, const altLoopParams_t *p)

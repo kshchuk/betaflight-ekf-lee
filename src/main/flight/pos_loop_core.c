@@ -59,6 +59,7 @@
 static float sq(float x) { return x * x; }
 static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 static float maxf(float a, float b) { return a > b ? a : b; }
+static float minf(float a, float b) { return a < b ? a : b; }
 static float dot3(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 static void cross3(const float a[3], const float b[3], float o[3])
 {
@@ -122,6 +123,9 @@ void posLoopParamsDefaults(posLoopParams_t *p)
     p->brakeTime = 1.0f;
     p->brakeVMax = 0.5f;
     p->settleFixes = 4;
+    // braking or level in the air this long (the fixes gone, or refused): land. The brake's trim held the 20261203
+    // flights for seconds while they drifted sideways
+    p->blindLand = 2.5f;
     p->cmdTimeout = 0.8f;
     p->stickRelease = 0.15f;
 }
@@ -139,6 +143,9 @@ void posLoopCoreInit(posLoopCore_t *c, const posLoopParams_t *p)
     c->estP.zuptSigma = p->zuptSigma;
     c->estP.accThrK = 0.0f;         // no throttle-dependent offset across the body
     c->estP.accThrKSigma = 0.0f;
+    c->estP.gateVel = 0.08f;        // horizontally a few degrees of attitude error are unmodelled acceleration
+    c->estP.gateAcc = 0.5f;
+    c->estP.reanchorMax = 0.2f;
     for (int i = 0; i < 2; i++) {
         altLoopEstInit(&c->est[i], &c->estP, 0.0f);
     }
@@ -313,16 +320,19 @@ void posLoopCoreFix(posLoopCore_t *c, altLoopCore_t *alt, const float pos[3], bo
     const int32_t gapUs = (int32_t)(p->fixTimeout * 1e6f);
     for (int i = 0; i < 2; i++) {
         altLoopEst_t *e = &c->est[i];
-        if (e->initialised && (int32_t)(nowUs - e->lastFixUs) > gapUs) {
-            // back after a gap the controller flew blind: take the fix as it is and start the velocity from rest. The
-            // dead-reckoned one is no better than none (20261203_015608_fly: 1.05 m/s after 4.8 s blind, flown at
-            // once as an 18.5 deg lunge); the next fixes give it back (settleFixes before it is flown)
-            e->initialised = false;
+        if (e->initialised && (int32_t)(nowUs - e->lastRxUs) > gapUs) {
+            // back after a gap the controller flew blind: start the velocity from rest. The dead-reckoned one is no
+            // better than none (20261203_015608_fly: 1.05 m/s after 4.8 s blind, flown at once as an 18.5 deg lunge);
+            // the next fixes give it back (settleFixes before it is flown). On the ground the fix is taken as it is;
+            // in the air only within the gate the blind time opened (estFix): a vision back elsewhere is refused
+            if (!e->strict) {
+                e->initialised = false;
+            }
             e->x[1] = 0.0f;
             e->P[1][1] = maxf(e->P[1][1], sq(0.5f));
             c->settle[i] = 0;
         }
-        if (e->rejectRun >= POS_REJECT_RESET) {
+        if (e->rejectRun >= POS_REJECT_RESET && !e->strict) {
             // the fixes have disagreed for a while: the reset takes the fix's position; let the velocity and the bias
             // follow the next fixes too (a reset with a wrong velocity would run off again)
             e->P[1][1] = maxf(e->P[1][1], sq(0.5f));
@@ -405,6 +415,9 @@ void posLoopCoreUpdate(posLoopCore_t *c, altLoopCore_t *alt, const posLoopInput_
     altLoopEstPredict(&c->est[1], &c->estP, ay, 0.0f, dt, in->nowUs);
     c->yawHist[c->est[0].head] = yawBf;
     const bool onFloor = !in->armed || alt->state == ALT_STATE_GROUND || alt->state == ALT_STATE_TAKEOFF;
+    for (int i = 0; i < 2; i++) {
+        c->est[i].strict = !onFloor && alt->est.strict && c->settle[i] >= p->settleFixes;
+    }
     if (onFloor) {
         altLoopEstZeroVelocity(&c->est[0], &c->estP);
         altLoopEstZeroVelocity(&c->est[1], &c->estP);
@@ -449,6 +462,12 @@ void posLoopCoreUpdate(posLoopCore_t *c, altLoopCore_t *alt, const posLoopInput_
         c->hold.yaw = fromTrack ? c->sp.yaw : c->yaw;
     }
     c->mode = mode;
+    // blind in the air (braking, or level after it) for long: land. No recovery (the vertical channel's ALT_FS_POS)
+    const bool blindAir = airborne && engaged && (mode == POS_MODE_BRAKE || (mode == POS_MODE_LEVEL && c->blindTime > 0.0f));
+    c->blindTime = blindAir ? c->blindTime + dt : 0.0f;
+    if (p->blindLand > 0.0f && c->blindTime > p->blindLand) {
+        alt->failsafe |= ALT_FS_POS;
+    }
 
     const float x[3] = { c->est[0].x[0], c->est[1].x[0], alt->est.x[0] };
     const float v[3] = { c->est[0].x[1], c->est[1].x[1], alt->est.x[1] };
@@ -495,10 +514,21 @@ void posLoopCoreUpdate(posLoopCore_t *c, altLoopCore_t *alt, const posLoopInput_
             xd[2] = x[2];
             vd[2] = v[2];
             ad[2] = 0.0f;
+        } else if (k->kx[2] > 0.0f) {
+            // the height error is never worth more than the vertical channel's climb and descent rates (kx / kv is its
+            // kpZ): an estimate far under the setpoint asks for 0.6 m/s, not the full thrust (20261203_030646, 29.2 s)
+            const float ez = x[2] - xd[2], r = k->kv[2] / k->kx[2];
+            xd[2] = x[2] - clampf(ez, -alt->p.vzMaxUp * r, alt->p.vzMaxDown * r);
         }
         const float b1d[3] = { cosf(yawD), sinf(yawD), 0.0f };
         const posLoopInteg_t integKeep = c->integ;
-        posLoopLee(k, x, vb, xd, vd, ad, b1d, c->Rv, dt, &c->integ, &c->lee);
+        // the climb authority is the vertical channel's (accMaxUp, none near the ceiling)
+        posLoopGains_t kk = *k;
+        kk.fzMax = minf(kk.fzMax > kk.fzMin ? kk.fzMax : 1e3f, k->g + alt->accUpCap);
+        if (kk.fzMin >= kk.fzMax) {
+            kk.fzMin = 0.0f;
+        }
+        posLoopLee(&kk, x, vb, xd, vd, ad, b1d, c->Rv, dt, &c->integ, &c->lee);
         if (brake) {
             // the blind estimate winds no horizontal integral
             for (int i = 0; i < 2; i++) {
@@ -510,7 +540,7 @@ void posLoopCoreUpdate(posLoopCore_t *c, altLoopCore_t *alt, const posLoopInput_
             const float fz = verticalForceNow(c, alt);
             followZ(c, 0.0f, 0.0f, 0.0f, fz);
             c->lee.F[2] = fz;
-            leeFinish(k, b1d, c->Rv, &c->lee);
+            leeFinish(&kk, b1d, c->Rv, &c->lee);
         } else {
             thrustOn = true;
             c->thrust = altLoopThrustForSpecificForce(alt, c->lee.f / k->m);

@@ -104,6 +104,7 @@ typedef struct posLoopParams_s {
     float brakeTime;        // s after fixTimeout over which the brake's velocity term fades out (the trim stays)
     float brakeVMax;        // m/s: the largest velocity the brake acts on (the blind estimate's is not trusted more)
     uint8_t settleFixes;    // fused fixes after a reset before the estimate is flown
+    float blindLand;        // s braking or level in the air (no fixes, or refused ones) before the landing (ALT_FS_POS)
     float cmdTimeout;       // s
     float stickRelease;     // stick deflection (0..1) that hands roll, pitch and yaw back to the pilot
 } posLoopParams_t;
@@ -169,6 +170,7 @@ typedef struct posLoopCore_s {
     float thrust;                   // throttle when POS_FLAG_THRUST
     float eR[3];
     float yawErr;
+    float blindTime;                // s braking or level in the air
 } posLoopCore_t;
 
 void posLoopParamsDefaults(posLoopParams_t *p);

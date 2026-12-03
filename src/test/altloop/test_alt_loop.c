@@ -303,9 +303,9 @@ static simResult_t runSim(const simCfg_t *s)
                     r.falseTouchdown = true;
                 }
             }
-            if (getenv("ALT_TRACE") && k % 100 == 1 && t > 11.5f && t < 16.0f) {
-                printf("t %.2f z %.3f vz %.3f | est z %.3f vz %.3f b %.2f | st %d fl 0x%02x fs %d thr %.3f hov %.3f integ %.2f ct %.2f\n",
-                       t, z, vz, c.est.x[0], c.est.x[1], c.est.x[2], c.state, c.flags, c.failsafe, c.thrOut,
+            if (getenv("ALT_TRACE") && k % 100 == 1 && t > atof(getenv("ALT_TRACE")) && t < atof(getenv("ALT_TRACE")) + 4.5f) {
+                printf("t %.2f z %.3f vz %.3f | est z %.3f vz %.3f b %.2f | st %d fl 0x%02x fs %d g %d dv %.2f vi %.2f thr %.3f hov %.3f integ %.2f ct %.2f\n",
+                       t, z, vz, c.est.x[0], c.est.x[1], c.est.x[2], c.state, c.flags, c.failsafe, c.guard, c.dvLeak, c.vzImu, c.thrOut,
                        c.hover.thr, c.integ, c.contactTime);
             }
             if (c.disarmRequest && armed) {
@@ -453,7 +453,8 @@ static void testHostStall(void)
         const simResult_t r = runSim(&s);
         printf("host stall %.1f s in the air: touchdowns %d, disarmed %d, state %d, hold z %.3f sd %.4f max %.3f\n",
                gaps[i], r.touchdowns, r.disarmed, r.stateEnd, r.zMean, r.zSd, r.zMax);
-        CHECK(r.touchdowns == 0 && !r.disarmed && r.stateEnd == ALT_STATE_FLY && r.zMax < 0.03f,
+        // (0.04: in flight one fix moves the bias by at most dbFixMax, so it settles a little slower after the stall)
+        CHECK(r.touchdowns == 0 && !r.disarmed && r.stateEnd == ALT_STATE_FLY && r.zMax < 0.04f,
               "a %.1f s host stall rides through", gaps[i]);
     }
 }
@@ -509,6 +510,54 @@ static void testTakeoffHostLoss(void)
     }
 }
 
+// the estimator in flight (strict, the 20261203 real flights): a step the vision makes is refused for good unless small
+// and consistent; the gate does not open while it refuses; on the ground a run of refused fixes still resets; a throttle
+// swing does not make the bias free
+static int strictRun(altLoopEst_t *e, const altLoopParams_t *p, uint32_t *t, float z, float secs, float thr)
+{
+    int fused = 0;
+    for (int n = 0; n < (int)(secs / 0.002f); n++) {
+        altLoopEstPredict(e, p, 0.0f, thr, 0.002f, *t);
+        *t += 2000;
+        if (n % 17 == 0) {
+            fused += altLoopEstFuse(e, p, z, *t - 100000, 0.0f, *t);
+        }
+    }
+    return fused;
+}
+
+static void testStrictGate(void)
+{
+    altLoopParams_t p;
+    altLoopParamsDefaults(&p);
+    altLoopEst_t e;
+    for (int strict = 0; strict < 2; strict++) {
+        altLoopEstInit(&e, &p, 0.3f);
+        uint32_t t = 1000000;
+        strictRun(&e, &p, &t, 0.3f, 3.0f, 0.36f);
+        e.strict = strict;
+        const int big = strictRun(&e, &p, &t, 0.8f, 3.0f, 0.36f);
+        printf("estimator %s: a 0.5 m step for 3 s: fused %d, estimate %.3f\n", strict ? "in flight" : "on the ground",
+               big, e.x[0]);
+        if (strict) {
+            CHECK(big == 0 && fabsf(e.x[0] - 0.3f) < 0.15f, "in flight a 0.5 m vision step is never taken (dead reckoning)");
+            const int back = strictRun(&e, &p, &t, 0.3f, 0.5f, 0.36f);
+            CHECK(back > 10 && fabsf(e.x[0] - 0.3f) < 0.02f, "the vision back where it was is fused again");
+            const int small = strictRun(&e, &p, &t, 0.43f, 1.0f, 0.36f);
+            printf("estimator in flight: a consistent 0.13 m step: fused %d, estimate %.3f\n", small, e.x[0]);
+            CHECK(small > 10 && fabsf(e.x[0] - 0.43f) < 0.02f, "a small consistent step is a new height");
+            // throttle swings 0.2 <-> 0.5 every 0.1 s for 2 s: the offset model's variance must not free the bias
+            for (int k = 0; k < 20; k++) {
+                strictRun(&e, &p, &t, 0.43f, 0.1f, k & 1 ? 0.5f : 0.2f);
+            }
+            printf("estimator in flight: bias sigma after throttle swings %.3f m/s^2\n", sqrtf(e.P[2][2]));
+            CHECK(sqrtf(e.P[2][2]) <= p.biasSigmaMax + 1e-4f, "throttle swings do not free the bias");
+        } else {
+            CHECK(big > 10 && fabsf(e.x[0] - 0.8f) < 0.02f, "on the ground a run of refused fixes still resets");
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -519,6 +568,7 @@ int main(int argc, char **argv)
     testHold(2.0f);
     testLand();
     testTakeoffVisionGap();
+    testStrictGate();
     testVisionGapAir();
     testVisionLoss();
     testLinkLoss();

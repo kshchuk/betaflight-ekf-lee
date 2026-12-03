@@ -69,6 +69,19 @@ typedef enum {
 #define ALT_FS_CMD              (1 << 0)
 #define ALT_FS_FIX              (1 << 1)
 #define ALT_FS_RX               (1 << 2)
+#define ALT_FS_GUARD            (1 << 3)    // the estimate disagreed with the physics (altLoopGuard_e): blind, latched
+#define ALT_FS_POS              (1 << 4)    // the position loop flew blind too long (no recovery either)
+
+// why the vertical guard tripped (altLoopCore_t.guard)
+typedef enum {
+    ALT_GUARD_NONE = 0,
+    ALT_GUARD_CLIMB,        // the accelerometer's own climb rate over guardVz
+    ALT_GUARD_PUSH,         // climb thrust for guardTime while the estimate says too low
+    ALT_GUARD_FLOOR,        // the estimate under the floor
+    ALT_GUARD_CEILING,      // the estimate at the ceiling
+    ALT_GUARD_DISAGREE,     // the fixes moved the climb rate guardDv off the accelerometer's within guardTau
+    ALT_GUARD_VISION,       // the fixes timed out while they were there and refused (the vision is elsewhere)
+} altLoopGuard_e;
 
 typedef struct altLoopParams_s {
     // estimator
@@ -116,6 +129,27 @@ typedef struct altLoopParams_s {
     float cmdTimeout;       // s
     float fixTimeout;       // s
     float cmdRecover;       // s: a host back within this long into a failsafe landing flies on (later: latched)
+    // vision consistency in flight (est.strict): the gate's prediction variance is never more than the IMU's error
+    // budget since the last fused fix allows, fixBudget(T) = fixSigma^2 + (gateVel T)^2 + (gateAcc T^2 / 2)^2,
+    // whatever the throttle-driven bias variance did to P; T stops growing while fixes are being refused
+    float gateVel;          // m/s, 0 = the filter's own P (as on the ground)
+    float gateAcc;          // m/s^2
+    float dvFixMax;         // m/s: the largest climb-rate correction one fix may make in flight
+    float dbFixMax;         // m/s^2: ... bias correction
+    float biasSigmaMax;     // m/s^2: the bias's standard deviation is never inflated past this
+    float reanchorMax;      // m: a run of refused fixes that agree is a new height only within this, in flight
+    float reanchorSpread;   // m: ... and within this of each other
+    float floorMargin;      // m: in flight, fixes this far under the floor are refused, the estimate that far: guard
+    float ceiling;          // m above the floor, 0 = unknown: fixes over it refused, the estimate near it: guard
+    float ceilingMargin;    // m: no climb thrust this far under the ceiling, the guard ...
+    // guards: the estimate against the accelerometer and the thrust (no vision); a trip lands blind (ALT_FS_GUARD)
+    float guardVz;          // m/s: the accelerometer's own climb rate (leaky, guardTau) over this
+    float guardDv;          // m/s: the estimate's climb rate moved this far from the accelerometer's (leaky)
+    float guardTau;         // s
+    float guardThrAcc;      // m/s^2: thrust asking for this much climb ...
+    float guardLowDz;       // m: ... while the estimate is this far under the setpoint (any, landing) ...
+    float guardTime;        // s: ... for this long
+    float blindLandMax;     // s: a blind landing this long is down (the band's top under hover brings it down sooner)
 } altLoopParams_t;
 
 typedef struct altLoopInput_s {
@@ -145,6 +179,12 @@ typedef struct altLoopEst_s {
     uint8_t rejectRun;
     float thrSlow;          // throttle, 0.3 s low-pass
     float offPrev;
+    // vision consistency (altLoopParams_t gateVel...)
+    bool strict;            // in flight: the owner sets it
+    uint32_t lastFixCapUs;  // capture time of the last fused fix
+    float gapAtRun;         // s: the time since the last fused fix when the present run of refused fixes began
+    float runMin, runMax;   // m: the run's innovations
+    uint32_t lastRxUs;      // when the last fix arrived, fused or not
 } altLoopEst_t;
 
 typedef struct altLoopHover_s {
@@ -191,6 +231,15 @@ typedef struct altLoopCore_s {
     float accCorr;          // m/s^2 last bias-corrected vertical acceleration
     uint16_t liftoffs, touchdowns;
     bool disarmRequest;     // a failsafe landing ended: the glue disarms
+    // guards (altLoopParams_t guardVz ...)
+    float vzImu;            // m/s: the accelerometer's own climb rate (leaky integral, slow bias)
+    float biasSlow;         // m/s^2: the bias, 3 s low-pass while the vision is trusted
+    float pushTime;         // s of climb thrust while the estimate says too low
+    float accUpCap;         // m/s^2: the climb authority now (accMaxUp, 0 near the ceiling)
+    uint8_t guard;          // altLoopGuard_e of the trip (latched with ALT_FS_GUARD)
+    float airTime;          // s in FLY or LAND since the last lift-off
+    float dvLeak;           // m/s: accelerometer's climb-rate change minus the estimate's (leaky, guardTau)
+    float vzEstPrev;
     // external thrust (the position loop, USE_POS_LOOP): used in FLY while fresh
     bool extOn;
     float extThr;

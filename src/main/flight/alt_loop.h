@@ -82,6 +82,10 @@ typedef struct altLoopConfig_s {
     uint16_t fixTimeoutMs;      // alt_loop_fix_timeout
     uint16_t linkDelayMs;       // alt_loop_link_delay: assumed host -> FC delay for fixes sent with an age only
     uint8_t landDisarm;         // alt_loop_land_disarm: 0 never, 1 after a failsafe landing
+    // appended (same PG version: a stored config keeps its values, these take their defaults); the first is 16 bit so
+    // it starts past the old size's padding byte
+    uint16_t ceilingCm;         // alt_loop_ceiling: the room's ceiling above the floor, 0 = unknown
+    uint8_t accUp;              // alt_loop_acc_up: 0.1 m/s^2 climb authority (the position loop's too)
 } altLoopConfig_t;
 
 PG_DECLARE(altLoopConfig_t, altLoopConfig);

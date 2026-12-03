@@ -1882,6 +1882,8 @@ const clivalue_t valueTable[] = {
     { "alt_loop_fix_timeout", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 5000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, fixTimeoutMs) },
     { "alt_loop_link_delay", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, linkDelayMs) },
     { "alt_loop_land_disarm", VAR_UINT8 | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, landDisarm) },
+    { "alt_loop_ceiling", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, ceilingCm) },
+    { "alt_loop_acc_up", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 5, 60 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, accUp) },
 #endif
 
 #ifdef USE_HIL_SIH

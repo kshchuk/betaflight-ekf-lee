@@ -43,7 +43,8 @@
  *   <= 62 bytes: type, dest, origin, status, the 5-byte MSP v2 header) carries up to 53 bytes of payload. The z of the
  *   setpoint and the fixes also go to the vertical channel (as MSP2_ALT_LOOP's zRef, vzFf and fixes would).
  * Reply (48 bytes):
- *   u8 version, u8 seq, u8 mode, u8 flags, u8 vertical state, u8 vertical flags, u8 vertical failsafe causes, u8 0
+ *   u8 version, u8 seq, u8 mode, u8 flags, u8 vertical state, u8 vertical flags, u8 vertical failsafe causes (bit3 GUARD, bit4 POS),
+ *   u8 the vertical guard's trip (altLoopGuard_e)
  *   u32 FC time us
  *   i16 x, y, z mm, i16 vx, vy, vz mm/s (estimates)
  *   i16 yaw 1e-4 rad (vision frame), i16 yaw offset 1e-4 rad
@@ -51,7 +52,7 @@
  *   i16 yaw rate setpoint 0.1 deg/s
  *   u16 throttle 1e-4, u16 hover 1e-4
  *   i16 accelerometer bias x, y mm/s^2
- *   u16 xy fixes fused, u16 rejected
+ *   u16 xy fixes fused, u16 fixes rejected (x and z)
  *   u16 last fix delay ms
  * Over CRSF the reply shares the downlink with the IMU telemetry: by default only every pos_loop_reply_div-th request
  * (or one with bit4) is answered.

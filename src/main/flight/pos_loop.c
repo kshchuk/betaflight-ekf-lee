@@ -322,7 +322,7 @@ int posLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
     sbufWriteU8(dst, alt->state);
     sbufWriteU8(dst, alt->flags);
     sbufWriteU8(dst, alt->failsafe);
-    sbufWriteU8(dst, 0);
+    sbufWriteU8(dst, alt->guard);
     sbufWriteU32(dst, now);
     sbufWriteU16(dst, clampI16(core.est[0].x[0] * 1000.0f));
     sbufWriteU16(dst, clampI16(core.est[1].x[0] * 1000.0f));
@@ -340,7 +340,7 @@ int posLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
     sbufWriteU16(dst, clampI16(core.est[0].x[2] * 1000.0f));
     sbufWriteU16(dst, clampI16(core.est[1].x[2] * 1000.0f));
     sbufWriteU16(dst, core.est[0].fused);
-    sbufWriteU16(dst, core.est[0].rejected);
+    sbufWriteU16(dst, core.est[0].rejected + alt->est.rejected);    // x and z
     sbufWriteU16(dst, clampU16(core.est[0].lastFixDelay * 1000.0f));
     return MSP_RESULT_ACK;
 }

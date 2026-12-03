@@ -67,6 +67,8 @@ PG_RESET_TEMPLATE(altLoopConfig_t, altLoopConfig,
     .fixTimeoutMs = 1500,
     .linkDelayMs = 40,
     .landDisarm = 1,
+    .ceilingCm = 0,
+    .accUp = 20,
 );
 
 static altLoopCore_t core;
@@ -101,6 +103,10 @@ static void paramsFromConfig(altLoopParams_t *p)
     p->impactAcc = c->impactAcc * 0.1f;
     p->cmdTimeout = c->cmdTimeoutMs * 0.001f;
     p->fixTimeout = c->fixTimeoutMs * 0.001f;
+    p->ceiling = c->ceilingCm * 0.01f;
+    if (c->accUp) {
+        p->accMaxUp = c->accUp * 0.1f;
+    }
 }
 
 void altLoopInit(void)

@@ -211,7 +211,14 @@ typedef struct simLog_s {
     double sumE2[3]; int n; float maxE; float sdX, sdY; float maxTilt; float yawErrEnd;
     double sx, sy, sxx, syy;
     float zMin, zMax, thrMin, thrMax; int zCross; double sz, szz;
+    float zTrueMax, zTrueMin, xyAway;   // SC_FAULT, after the fault: the true height's range, the farthest from the setpoint
+    uint8_t altFs, guard, posMode, altState;
 } simLog_t;
+
+// SC_FAULT: what the vision reports from simFault.t0 on (the 20261203 real flights' failures and the HIL presets')
+enum { F_ZIGZAG, F_SHIFT, F_REINIT, F_SIGN, F_SCALE, F_DRIFT, F_HIGH, F_COUNT };
+static const char *const F_NAME[F_COUNT] = { "zigzag", "shift", "reinit", "sign", "scale", "drift", "high" };
+static struct { int kind; float t0, amp; } simFault;
 
 // the airframe under the loop. IDEAL is the model the loop assumes; REAL is what the 2026-12-03 blackbox of the first
 // real SE(3) flights measured on the Meteor75 Pro (btfl_001/002, 2 kHz, eRPM): thrust per throttle about 1.3x the
@@ -261,7 +268,7 @@ static void rotate(float R[3][3], const float w[3], float dt)
     }
 }
 
-enum { SC_HOLD, SC_STEP, SC_YAW, SC_VISLOSS, SC_CMDLOSS, SC_STALL, SC_BLIND, SC_REACQ };
+enum { SC_HOLD, SC_STEP, SC_YAW, SC_VISLOSS, SC_CMDLOSS, SC_STALL, SC_BLIND, SC_REACQ, SC_FAULT };
 
 static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
 {
@@ -280,6 +287,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     altLoopParams_t ap;
     altLoopParamsDefaults(&ap);
     ap.accThrK = plant.fwAccK;
+    ap.ceiling = 2.21f;
     if (plant.fixSigma > 0) ap.fixSigma = plant.fixSigma;
     if (plant.thrExpo > 0) ap.thrExpo = plant.thrExpo;
     static altLoopCore_t alt;
@@ -306,7 +314,10 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     memset(&sp, 0, sizeof(sp));
     sp.p[2] = 0.5f;
     bool engaged = false;
-    const float T = scenario == SC_YAW ? 20.0f : (scenario == SC_HOLD ? plant.T : 16.0f);
+    const float T = scenario == SC_YAW ? 20.0f : (scenario == SC_HOLD ? plant.T : (scenario == SC_FAULT ? 25.0f : 16.0f));
+    float f0[3] = { 0 };
+    bool f0Set = false;
+    int fixN = 0;
     const int delaySteps = (int)(plant.motorDelay / dt + 0.5f);
     const float attErr = scenario == SC_BLIND ? 3.0f * 0.0174533f : 0.0f;
     float pLoss[2] = { 0.0f, 0.0f };
@@ -333,6 +344,9 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         if (scenario == SC_STEP && t > 6.0f) {
             sp.p[0] = 0.5f;
         }
+        if (scenario == SC_FAULT && simFault.kind == F_HIGH && t >= simFault.t0) {
+            sp.p[2] = simFault.amp;     // a host asking for more than the room has (no fence set)
+        }
         if (scenario == SC_YAW && t > 6.0f) {
             // a 180 deg turn at 30 deg/s, holding position
             const float y = fminf((t - 6.0f) * 0.5236f, 3.14159f);
@@ -353,6 +367,42 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
                 pend[npend][3] = s.p[2] + plant.fixNoise * nrand(&seed);
                 pend[npend][4] = posLoopWrapPi(yawW + s.yawOff + 0.017f * nrand(&seed));
                 pendCap[npend] = now + (uint32_t)(int32_t)(plant.stampErr * 1e6f);
+                if (scenario == SC_FAULT && t >= simFault.t0) {
+                    float *f = &pend[npend][1];
+                    if (!f0Set) {
+                        f0[0] = f[0]; f0[1] = f[1]; f0[2] = f[2];
+                        f0Set = true;
+                    }
+                    const float a = simFault.amp, dt0 = t - simFault.t0;
+                    switch (simFault.kind) {
+                    case F_ZIGZAG:      // 030646 27.5-28.9 s: low-inlier tracking, 5-16 cm per frame, alternating
+                        if (dt0 < 2.0f) {
+                            const float sgn = (fixN & 1) ? 1.0f : -1.0f, m = 0.5f + urand(&seed);
+                            f[2] += sgn * a * m;
+                            f[0] += sgn * 0.5f * a * m;
+                            f[1] -= sgn * 0.3f * a * m;
+                        }
+                        break;
+                    case F_SHIFT:       // a PnP / map refinement step that stays
+                        f[2] += a;
+                        break;
+                    case F_REINIT:      // the VIO starts again in a wrong origin
+                        f[0] += 0.3f; f[1] += 0.2f; f[2] += a;
+                        break;
+                    case F_SIGN:        // hover5: the height reads low by a x the rise
+                        f[2] -= (1.0f + a) * (f[2] - f0[2]);
+                        break;
+                    case F_SCALE:
+                        for (int k = 0; k < 3; k++) f[k] = f0[k] + a * (f[k] - f0[k]);
+                        break;
+                    case F_DRIFT:       // a slow height drift (no step, no jitter)
+                        f[2] += a * dt0;
+                        break;
+                    default:
+                        break;
+                    }
+                    fixN++;
+                }
                 npend++;
             }
         }
@@ -437,6 +487,14 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         }
         // ---- log (vision frame)
         const float vx = co * s.p[0] - so * s.p[1], vy = so * s.p[0] + co * s.p[1];
+        if (scenario == SC_FAULT && t >= simFault.t0) {
+            if (!(log->zTrueMax > 0.0f)) {
+                log->zTrueMin = s.p[2];
+            }
+            log->zTrueMax = fmaxf(log->zTrueMax, s.p[2]);
+            log->zTrueMin = fminf(log->zTrueMin, s.p[2]);
+            log->xyAway = fmaxf(log->xyAway, sqrtf((vx - sp.p[0]) * (vx - sp.p[0]) + (vy - sp.p[1]) * (vy - sp.p[1])));
+        }
         if (t > 4.0f && t < (scenario == SC_STALL ? 14.0f : (scenario == SC_HOLD ? T : 10.0f)) && scenario != SC_STEP) {
             const float e[3] = { vx - sp.p[0], vy - sp.p[1], s.p[2] - sp.p[2] };
             for (int i = 0; i < 3; i++) {
@@ -492,8 +550,10 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         holdX = vx; holdY = vy;
         (void)tAngle;
         if (verbose && (n % 500 == 0 || (getenv("POS_FINE") && t > atof(getenv("POS_FINE")) && t < atof(getenv("POS_FINE")) + 1.2f && n % 25 == 0))) {
-            printf("  t %5.1f mode %d alt %d xyz %6.3f %6.3f %6.3f est %6.3f %6.3f yaw %6.2f off %5.2f thr %.3f\n", t,
-                   pc.mode, alt.state, vx, vy, s.p[2], pc.est[0].x[0], pc.est[1].x[0], pc.yaw, pc.yawOffset, thrCmd);
+            printf("  t %5.2f mode %d alt %d xyz %6.3f %6.3f %6.3f est %6.3f %6.3f z %6.3f vz %6.3f b %5.2f fs %x g %d "
+                   "run %d fu %d rej %d vzImu %5.2f dv %5.2f thr %.3f\n", t, pc.mode, alt.state, vx, vy, s.p[2], pc.est[0].x[0],
+                   pc.est[1].x[0], alt.est.x[0], alt.est.x[1], alt.est.x[2], alt.failsafe, alt.guard, alt.est.rejectRun,
+                   alt.est.fused, alt.est.rejected, alt.vzImu, alt.dvLeak, thrCmd);
         }
     }
     const float yawV = posLoopWrapPi(atan2f(s.R[1][0], s.R[0][0]) + s.yawOff);
@@ -506,6 +566,10 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     if (scenario == SC_REACQ) {
         log->maxTilt = maxTiltReacq;
     }
+    log->altFs = alt.failsafe;
+    log->guard = alt.guard;
+    log->posMode = (uint8_t)pc.mode;
+    log->altState = (uint8_t)alt.state;
     return landed;
 }
 
@@ -533,7 +597,9 @@ static void testRealAirframe(void)
     realHold(-0.08f, &L, &zpp, &hz);
     printf("real airframe, fixes dated 80 ms too old: z p-p %.3f m (%.2f Hz), thr %.3f..%.3f\n", zpp, hz, L.thrMin,
            L.thrMax);
-    CHECK(zpp > 0.2f && L.thrMax - L.thrMin > 0.25f, "the 80 ms dating error makes the real flights' limit cycle");
+    // (the climb authority now ends it at hover x 1.2: 0.42 here, the logs' 0.48 no more)
+    CHECK(zpp > 0.12f && L.thrMax - L.thrMin > 0.15f && L.thrMax < 0.43f,
+          "the 80 ms dating error makes the real flights' limit cycle, within the climb authority");
     realHold(0.04f, &L, &zpp, &hz);
     printf("real airframe, fixes dated 40 ms too fresh: z p-p %.3f m (%.2f Hz)\n", zpp, hz);
     CHECK(zpp < 0.12f, "a 40 ms over-correction stays a hold");
@@ -585,6 +651,36 @@ static void testClosedLoop(void)
     }
 }
 
+// bad vision fixes (the 20261203 real flights: ceiling, floor, sideways): the quad must never be driven into the
+// ceiling (2.21 m) or far across the room; it holds on, or lands. Real airframe, fixes dated right, hold at 0.5 m.
+static void testBadFixes(void)
+{
+    static const struct { int kind; float amp; float zMax, xyMax; } C[] = {
+        { F_ZIGZAG, 0.15f, 0.80f, 0.40f },
+        { F_SHIFT, -0.5f, 0.80f, 0.40f },   // reads 0.5 m low: the old loop climbed 0.5 m
+        { F_SHIFT, 0.5f, 0.80f, 0.40f },
+        { F_REINIT, -0.6f, 0.80f, 0.50f },
+        { F_SIGN, 0.5f, 1.25f, 0.40f },     // reads lower as it climbs: the old loop ran away to the ceiling
+        { F_SCALE, 2.0f, 0.80f, 0.40f },
+        { F_DRIFT, -0.03f, 1.10f, 0.40f },  // not observable without a second height reference: 3 cm/s for 15 s
+        { F_HIGH, 2.6f, 2.00f, 0.40f },     // the estimate right, the setpoint over the 2.21 m ceiling
+    };
+    plant = PLANT_REAL;
+    for (unsigned i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
+        simLog_t L;
+        simFault.kind = C[i].kind;
+        simFault.t0 = 10.0f;
+        simFault.amp = C[i].amp;
+        const int fl = simRun(POS_ATT_RATE, SC_FAULT, &L, false);
+        printf("bad fixes %-6s %+5.2f: true z %.2f..%.2f m, %.2f m from the setpoint, floor %d, alt state %d failsafe "
+               "0x%02x guard %d, pos mode %d\n", F_NAME[C[i].kind], C[i].amp, L.zTrueMin, L.zTrueMax, L.xyAway, fl,
+               L.altState, L.altFs, L.guard, L.posMode);
+        CHECK(L.zTrueMax < C[i].zMax && L.xyAway < C[i].xyMax, "bad fixes %s %+.2f: no ceiling, no wall",
+              F_NAME[C[i].kind], C[i].amp);
+    }
+    plant = PLANT_IDEAL;
+}
+
 static void holdSummary(const char *name, posLoopAtt_e att)
 {
     simLog_t L;
@@ -631,6 +727,15 @@ int main(int argc, char **argv)
         holdSummary("explore", (posLoopAtt_e)att);
         return 0;
     }
+    if (argc > 3 && !strcmp(argv[1], "-f")) {    // -f kind amp: one bad-fix run, verbose
+        simLog_t L;
+        plant = PLANT_REAL;
+        simFault.kind = atoi(argv[2]);
+        simFault.t0 = 10.0f;
+        simFault.amp = (float)atof(argv[3]);
+        simRun(POS_ATT_RATE, SC_FAULT, &L, true);
+        return 0;
+    }
     if (argc > 2 && !strcmp(argv[1], "-v")) {
         simLog_t L;
         simRun((posLoopAtt_e)atoi(argv[2]), argc > 3 ? atoi(argv[3]) : SC_HOLD, &L, true);
@@ -642,6 +747,7 @@ int main(int argc, char **argv)
     testRateSigns();
     testClosedLoop();
     testRealAirframe();
+    testBadFixes();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }
