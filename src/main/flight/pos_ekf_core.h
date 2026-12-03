@@ -67,6 +67,11 @@
  *     8+ refusals re-anchors only if its innovations are a line (rms <= reanchorResid, slope <= reanchorVelMax) with
  *     |offset| <= reanchorMax, or <= reanchorMaxLong after reanchorLongS; the re-anchor shifts p by the offset and v by
  *     the slope. The non-strict path is the KF's.
+ *   - tilt anchor: every tiltRefEvery predicts the body up vector is compared with Betaflight's (upBody, yaw-free), a gated 2x2
+ *     update on dth_x, dth_y with sigma tiltRefSigma (5 deg), and a hard reset of the tilt (heading kept) beyond
+ *     tiltResetMax (15 deg). A divergence guard, not a tilt source.
+ *   - separate gates: fixGate (xy, 2 dof) and fixGateZ; in strict mode z (and xy during a refused run) never fuses a fix
+ *     more than refusedGateMax away, whatever the sigma gate says: a consistent but wrong vision stays refused.
  *   - the corrections injected by the decimated updates and by the fix stages are carried into the stored past
  *     (lazily: a quadratic in the entry's age, flushed every POS_EKF_HIST_FLUSH entries).
  */
@@ -103,7 +108,8 @@ typedef struct posEkfParams_s {
     float accThrKnee;           // ... above the knee
     float accThrKSigma;         // its uncertainty: the z bias moves with the slow throttle
     float fixSigma;             // m, default vision position noise
-    float fixGate;              // sigmas
+    float fixGate;              // sigmas: the xy channel's NIS gate (2 dof)
+    float fixGateZ;             // sigmas: the z channel's gate
     float fixDelayNoise;        // 1: add accNoise^2 D^3 / 3 to the noise of a delayed position fix
     float yawSigma;             // rad
     float yawGate;              // rad, hard gate on the heading innovation
@@ -137,6 +143,9 @@ typedef struct posEkfParams_s {
     uint8_t zuptDecim;
     float gyroZeroSigma;        // rad/s
     float levelSigma;           // rad
+    uint16_t tiltRefEvery;      // predicts between tilt anchors to Betaflight's attitude (0: off)
+    float tiltRefSigma;         // rad, the anchor's noise (gate 5 sigma)
+    float tiltResetMax;         // rad: a tilt difference beyond this resets the tilt to Betaflight's
     float initSigmaP, initSigmaV, initSigmaTilt, initSigmaYaw, initSigmaBa, initSigmaBg;
 } posEkfParams_t;
 
@@ -152,6 +161,8 @@ typedef struct posEkfInput_s {
     bool strict;                // XY channel: in flight with a settled estimate, conservative fix policy
     bool strictZ;               // the same for the Z channel
     bool zuptKeepBias;          // with onGround: the zero-velocity update leaves ba and bg alone (taking off)
+    bool upValid;               // upBody is Betaflight's attitude: anchors the tilt (yaw-free)
+    float upBody[3];            // Betaflight's earth-up unit vector in body FLU (rMat row 2 mapped to FLU)
 } posEkfInput_t;
 
 typedef struct posEkfChan_s {
@@ -212,6 +223,9 @@ typedef struct posEkf_s {
     uint16_t fixSeq, fixDropped;           // fixes completed (lastFixFlags is theirs), fixes refused for a full queue
     bool dragPend;
     uint8_t dragWin;
+    uint16_t tiltCnt;
+    bool tiltPend;
+    float tiltUp[3];
     uint8_t dragAxis;
     float dragFm[3], dragScale;
     bool gndPend, gndStill, gndDisarmed, gndKeepBias;
@@ -234,6 +248,8 @@ typedef struct posEkf_s {
     uint8_t yawRejectRun;
     uint32_t lastYawFixUs;
     float lastYawInnov;
+    uint16_t tiltRefFused, tiltRefRejected, tiltResets;
+    float tiltRefInnov[2];
     uint16_t dragFused, dragRejected;
     float dragInnov[2], dragNis;
     bool tiltInit;
