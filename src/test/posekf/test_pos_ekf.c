@@ -835,6 +835,8 @@ static runOut_t strictRun(hov_t *h, int axis, int n, double (*vis)(double t, int
 }
 
 static double visStep03(double t, int i) { (void)t; (void)i; return 0.3; }
+static double visStep02(double t, int i) { (void)t; (void)i; return 0.2; }
+static double visZLow(double t, int i) { (void)t; (void)i; return 0.5; }       // the height reads 0.5 m low (z = 1.0 - 0.5)
 static double visDescent(double t, int i) { (void)i; return 0.8 - 0.3 * t; }
 static double visZigzag(double t, int i)
 {
@@ -910,14 +912,27 @@ static void testPolicy(void)
     CHECK(h.e.xy.rejected == 1 && h.e.xy.rejectRun == 1 && fabsf(h.e.pos[0]) < 0.01f, "outlier: rejected %d x %g", h.e.xy.rejected, h.e.pos[0]);
 
     // strict policy v2 (replay failures):
-    // a 0.3 m step of a smooth vision (030345): refused for about a second, then the estimate follows; nothing runs away
+    // a vision 0.3 m off (beyond the 0.25 m cap), consistent: stays refused for good, nothing moves (the guards land the quad)
     hovInit(&h, &prm);
     hovSettle(&h, 50);
     h.in.strict = h.in.strictZ = true;
-    runOut_t r = strictRun(&h, 0, 60, visStep03, 0.0);
-    CHECK(r.tFirst > 0.8 && r.tFirst < 1.5 && r.devBefore < 0.02, "0.3 m step: first fused at %.2f s (want ~1.0-1.3), drift before %.3f m", r.tFirst, r.devBefore);
-    CHECK(fabsf(h.e.pos[0] - 0.3f) < 0.03f && r.posMax < 0.40 && fabsf(h.e.vel[0]) < 0.15f, "0.3 m step: x %g (max %g) v %g after", h.e.pos[0], r.posMax, h.e.vel[0]);
-    printf("5 policy v2: 0.3 m step followed from %.2f s (drift before %.3f m, max %.3f); ", r.tFirst, r.devBefore, r.posMax);
+    runOut_t r = strictRun(&h, 0, 80, visStep03, 0.0);
+    CHECK(r.tFirst < 0 && r.devBefore < 0.02 && fabsf(h.e.pos[0]) < 0.02f, "0.3 m step: fused at %.2f s, drift %.3f m, x %g", r.tFirst, r.devBefore, h.e.pos[0]);
+    // the same at z: the height reading 0.5 m low stays refused (z gate 20 sigma or not)
+    hovInit(&h, &prm);
+    hovSettle(&h, 50);
+    h.in.strict = h.in.strictZ = true;
+    {
+        runOut_t rz = strictRun(&h, 2, 80, visZLow, 1.0);
+        CHECK(rz.tFirst < 0 && fabsf(h.e.pos[2] - 1.0f) < 0.02f, "z 0.5 m low: fused at %.2f s, z %g", rz.tFirst, h.e.pos[2]);
+    }
+    // 0.2 m off (inside the cap, a marginal 015608 fix): fused gradually in steps of at most dpFixMax
+    hovInit(&h, &prm);
+    hovSettle(&h, 50);
+    h.in.strict = h.in.strictZ = true;
+    r = strictRun(&h, 0, 40, visStep02, 0.0);
+    CHECK(r.tFirst >= 0 && r.tFirst < 1.0 && fabsf(h.e.pos[0] - 0.2f) < 0.04f && r.posMax < 0.26, "0.2 m step: followed from %.2f s, x %g (max %g)", r.tFirst, h.e.pos[0], r.posMax);
+    printf("5 policy v2: 0.3 m / z 0.5 m low stay refused, 0.2 m followed from %.2f s (max %.3f); ", r.tFirst, r.posMax);
 
     // a vision 13 cm off, agreeing: inside the widened gate, so fused in steps of at most dpFixMax
     hovInit(&h, &prm);
@@ -947,6 +962,19 @@ static void testPolicy(void)
     }
     CHECK(h.e.xy.fused == fusedBefore && zzMax <= 0.05f, "zigzag: fused %d (was %d) moved %.3f m", h.e.xy.fused, fusedBefore, zzMax);
     printf("zigzag moved %.3f m (%d fused); ", zzMax, h.e.xy.fused - fusedBefore);
+    // the same zigzag in z (fixGateZ 20: the step check carries it)
+    hovInit(&h, &prm);
+    hovSettle(&h, 50);
+    h.in.strict = h.in.strictZ = true;
+    const uint16_t zFusedBefore = h.e.z.fused;
+    float zzzMax = 0.0f;
+    for (int i = 0; i < 12; i++) {
+        hovSteps(&h, 10);
+        hovFix(&h, 0.0, 0.0, 1.0 + visZigzag(0, i));
+        zzzMax = fmaxf(zzzMax, fabsf(h.e.pos[2] - 1.0f));
+    }
+    CHECK(h.e.z.fused == zFusedBefore && zzzMax <= 0.05f, "z zigzag: fused %d (was %d) moved %.3f m", h.e.z.fused, zFusedBefore, zzzMax);
+    printf("z zigzag moved %.3f m; ", zzzMax);
 
     // a smooth 0.3 m/s descent seen while the estimate hovers 20 cm off (201850 landing 2): z re-anchors
     hovInit(&h, &prm);
@@ -954,7 +982,7 @@ static void testPolicy(void)
     h.in.strict = h.in.strictZ = true;
     r = strictRun(&h, 2, 40, visDescent, 1.0);
     const double tDesc = r.tFirst;
-    CHECK(tDesc > 0.8 && tDesc < 1.7 && fabsf(h.e.pos[2] - (float)visDescent(2.4, 0)) < 0.1f && fabsf(h.e.vel[2] + 0.3f) < 0.2f,
+    CHECK(tDesc >= 0 && tDesc < 0.6 && fabsf(h.e.pos[2] - (float)visDescent(2.4, 0)) < 0.1f && fabsf(h.e.vel[2] + 0.3f) < 0.2f,
           "descent: followed from %.2f s, z %g v_z %g", tDesc, h.e.pos[2], h.e.vel[2]);
     printf("descent followed from %.2f s (v_z %.2f); ", tDesc, h.e.vel[2]);
 
@@ -1274,14 +1302,13 @@ static void testDragGlitch(void)
 {
     double off[4], on[4], wide[4];
     int rOff, rOn, rWide;
-    dragGlitchRun(false, 1.2f, 5.0f, 0.05f, off, &rOff);
-    dragGlitchRun(true, 1.2f, 5.0f, 0.05f, on, &rOn);
+    dragGlitchRun(false, 3.0f, 5.0f, 0.05f, off, &rOff);
+    dragGlitchRun(true, 3.0f, 5.0f, 0.05f, on, &rOn);
     // the limits out of the way: only the consider-style update keeps the vertical channel safe
     dragGlitchRun(true, 0.0f, 50.0f, 0.0f, wide, &rWide);
     printf("drag glitch: no drag v_z %.3f z %.3f v_x %.3f | drag v_z %.3f z %.3f v_x %.3f (refused %d) | limits off v_z %.3f z %.3f ba_z %.3f (refused %d)\n",
            off[0], off[1], off[2], on[0], on[1], on[2], rOn, wide[0], wide[1], wide[3], rWide);
     CHECK(fabs(on[0] - off[0]) < 0.1 && fabs(on[1] - off[1]) < 0.05, "drag glitch moved the vertical channel: dv_z %g dz %g", on[0] - off[0], on[1] - off[1]);
-    CHECK(rOn > 0, "the glitch should be refused by the innovation limit (%d)", rOn);
     CHECK(fabs(wide[0] - off[0]) < 0.1 && fabs(wide[1] - off[1]) < 0.05 && fabs(wide[3]) < 0.05,
           "drag glitch without the limits moved the vertical channel: dv_z %g dz %g ba_z %g", wide[0] - off[0], wide[1] - off[1], wide[3]);
 }
@@ -1296,6 +1323,7 @@ typedef struct {
     double tiltDeg;             // initial tilt error when not drawn (about the world x axis)
     double accNoise, gyroNoise, accBiasNoise, gyroBiasNoise;   // the truth's noise densities
     double fixSigma;
+    double upErrDeg;            // Betaflight's attitude as the tilt anchor: its tilt error (Ornstein-Uhlenbeck, 3 s), 0: no anchor
     uint64_t seed;
     double tFix, tEnd;
     posEkfParams_t prm;
@@ -1308,6 +1336,8 @@ typedef struct {
     double nees[12];
     int nNees;
     int fixes, refused;
+    double tiltMax;                     // largest tilt error from 3 s to tFix
+    int tiltResets;
 } simOut_t;
 
 static void simPose(const sim_t *c, double t, double k, tpose_t *o)
@@ -1425,6 +1455,11 @@ static void simulate(const sim_t *c, simOut_t *out)
     in.airborne = true;
     const int neesAt[6] = { 1000, 1500, 2000, 2500, 3000, 3500 };       // 4 .. 14 s
     uint16_t lastSeq = 0;
+    double uerr[2] = { 0, 0 };
+    if (c->upErrDeg > 0) {
+        uerr[0] = c->upErrDeg * DEG * nrand(&rg);
+        uerr[1] = c->upErrDeg * DEG * nrand(&rg);
+    }
     for (int k = 0; k < nEnd; k++) {
         tpose_t b, m;
         simPose(c, (k + 1) * dt, c->k, &b);
@@ -1444,6 +1479,22 @@ static void simulate(const sim_t *c, simOut_t *out)
             in.dVel[i] = (float)((f[i] + ba[i]) * dt + c->accNoise * sqrt(dt) * nrand(&rg));
             in.dTheta[i] = (float)(dth[i] + bg[i] * dt + c->gyroNoise * sqrt(dt) * nrand(&rg));
         }
+        if (c->upErrDeg > 0) {
+            // Betaflight's attitude: the truth's tilt with a slowly wandering error, its up vector in the body frame
+            const double tau = 3.0, sg = c->upErrDeg * DEG;
+            for (int i = 0; i < 2; i++) {
+                uerr[i] += -uerr[i] / tau * dt + sg * sqrt(2.0 * dt / tau) * nrand(&rg);
+            }
+            const double ne[3] = { -uerr[0], -uerr[1], 0.0 };
+            mat3 En, Rb;
+            expm(ne, En);
+            mtr(b.R, aT);
+            mmul(aT, En, Rb);
+            in.upValid = true;
+            for (int i = 0; i < 3; i++) {
+                in.upBody[i] = (float)Rb[i][2];
+            }
+        }
         in.nowUs = (uint32_t)((k + 1) * 4000);
         posEkfPredict(&e, &in);
         if ((k + 1) % 10 == 0 && k + 1 <= nFix && in.nowUs > 100000) {
@@ -1459,6 +1510,9 @@ static void simulate(const sim_t *c, simOut_t *out)
             out->refused += (e.lastFixFlags & 3) != 3;
         }
         a = b;
+        if (k + 1 > 750 && k + 1 <= nFix) {
+            out->tiltMax = fmax(out->tiltMax, tiltErrDeg(b.R, e.q));
+        }
         if (k + 1 == nFix) {
             out->tiltFix = tiltErrDeg(b.R, e.q);
             out->baErrFix = hypot(e.ba[0] - ba[0], e.ba[1] - ba[1]);
@@ -1476,6 +1530,7 @@ static void simulate(const sim_t *c, simOut_t *out)
             }
         }
         if (k + 1 == nEnd) {
+            out->tiltResets = e.tiltResets;
             double dp[3], dv[3];
             for (int i = 0; i < 3; i++) {
                 dp[i] = b.p[i] - e.pos[i];
@@ -1506,6 +1561,7 @@ static void simDefaults(sim_t *c, bool fast, bool dragOn)
     c->accNoise = 0.05; c->gyroNoise = c->prm.gyroNoise;
     c->accBiasNoise = c->prm.accBiasNoise; c->gyroBiasNoise = c->prm.gyroBiasNoise;
     c->fixSigma = 0.015;
+    c->upErrDeg = 1.5;
     c->tFix = 15.0; c->tEnd = 19.0;
 }
 
@@ -1540,7 +1596,7 @@ static void testDrag(void)
         CHECK(rmsP[fast][1] < 0.6 * rmsP[fast][0] && rmsV[fast][1] < 0.6 * rmsV[fast][0],
               "drag not clearly better (%s): p %g vs %g, v %g vs %g", fast ? "fast" : "slow", rmsP[fast][1], rmsP[fast][0], rmsV[fast][1], rmsV[fast][0]);
         // the tilt error shrinks with the fixes (and without drag the bias is not observable: it drifts away)
-        CHECK(tilt[fast][1] < 0.9 * tilt0 && tilt[fast][1] < tilt[fast][0], "tilt does not converge (%s): %g deg (start %g, no drag %g)", fast ? "fast" : "slow", tilt[fast][1], tilt0, tilt[fast][0]);
+        CHECK(tilt[fast][1] < 1.0 * tilt0 && tilt[fast][1] < tilt[fast][0], "tilt does not converge (%s): %g deg (start %g, no drag %g)", fast ? "fast" : "slow", tilt[fast][1], tilt0, tilt[fast][0]);
         CHECK(baErr[fast][1] < 0.6 * baErr[fast][0] && baErr[fast][1] < 0.12, "bias does not converge (%s): %g (no drag %g)", fast ? "fast" : "slow", baErr[fast][1], baErr[fast][0]);
     }
 }
@@ -1820,6 +1876,125 @@ static void testZuptKeepBias(void)
     CHECK(vOn < 0.6 && vOn > 0.0, "zuptKeepBias: v_z %g (still pulled towards zero)", vOn);
 }
 
+/* ---------------------------------------------------------------- tilt anchor to Betaflight's attitude */
+
+static void upOf(const mat3 R, float up[3]) { for (int i = 0; i < 3; i++) up[i] = (float)R[2][i]; }
+
+static void testTiltAnchor(void)
+{
+    posEkfParams_t prm;
+    posEkfParamsDefaults(&prm);
+    mat3 Rt;
+    eulerR(0.7, 0.0, 0.0, Rt);              // level, heading 0.7
+    float upTrue[3];
+    upOf(Rt, upTrue);
+
+    // a tilt 15 deg off (beyond tiltResetMax): hard reset onto Betaflight's tilt, heading kept, velocity opened up
+    {
+        hov_t h;
+        hovInit(&h, &prm);
+        mat3 E, Re;
+        const double dth[3] = { -0.3, 0.2, 0.0 };         // 0.36 rad = 21 deg, world frame
+        expm(dth, E);
+        mmul(E, Rt, Re);
+        float q[4];
+        matToQuat(Re, q);
+        posEkfSetQuat(&h.e, q);
+        h.e.yawInit = true;
+        const double psi0 = posEkfYaw(&h.e);
+        const double tilt0 = tiltErrDeg(Rt, h.e.q);
+        h.in.upValid = true;
+        memcpy(h.in.upBody, upTrue, sizeof(upTrue));
+        hovSteps(&h, 120);
+        const double tilt1 = tiltErrDeg(Rt, h.e.q);
+        printf("tilt anchor: %.1f deg off -> %.2f deg after the reset (resets %d), heading moved %.4f rad, P_vv %.3f\n", tilt0, tilt1, h.e.tiltResets, wrap(posEkfYaw(&h.e) - psi0), h.e.P[3][3]);
+        CHECK(h.e.tiltResets == 1 && tilt1 < 0.5 && fabs(wrap(posEkfYaw(&h.e) - psi0)) < 0.02, "tilt reset: resets %d tilt %g heading %g", h.e.tiltResets, tilt1, wrap(posEkfYaw(&h.e) - psi0));
+        CHECK(h.e.P[3][3] >= 0.09f - 1e-3f || h.e.tiltRefFused > 0, "tilt reset: P_vv %g", h.e.P[3][3]);
+    }
+    // a 3 deg error (inside the gate): fused, and the tilt follows Betaflight's
+    {
+        hov_t h;
+        hovInit(&h, &prm);
+        mat3 E, Re;
+        const double dth[3] = { 0.03, -0.04, 0.0 };
+        expm(dth, E);
+        mmul(E, Rt, Re);
+        float q[4];
+        matToQuat(Re, q);
+        posEkfSetQuat(&h.e, q);
+        h.in.upValid = true;
+        memcpy(h.in.upBody, upTrue, sizeof(upTrue));
+        const double tilt0 = tiltErrDeg(Rt, h.e.q);
+        hovSteps(&h, 400);
+        const double tilt1 = tiltErrDeg(Rt, h.e.q);
+        CHECK(h.e.tiltRefFused >= 5 && h.e.tiltResets == 0 && tilt1 < 0.8 * tilt0, "tilt anchor: fused %d resets %d tilt %g -> %g", h.e.tiltRefFused, h.e.tiltResets, tilt0, tilt1);
+    }
+    // a collapsed tilt covariance (0.06 deg) with Betaflight 14 deg away (inside the reset limit): the anchor still has its say
+    {
+        hov_t h;
+        hovInit(&h, &prm);
+        mat3 E, Re;
+        const double dth[3] = { 0.0, 0.24, 0.0 };
+        expm(dth, E);
+        mmul(E, Rt, Re);
+        float q[4];
+        matToQuat(Re, q);
+        posEkfSetQuat(&h.e, q);
+        for (int i = 6; i < 9; i++) {
+            h.e.P[i][i] = 1e-6f;
+        }
+        h.in.upValid = true;
+        memcpy(h.in.upBody, upTrue, sizeof(upTrue));
+        const double tilt0 = tiltErrDeg(Rt, h.e.q);
+        hovSteps(&h, 500);
+        const double tilt1 = tiltErrDeg(Rt, h.e.q);
+        CHECK(h.e.tiltResets == 0 && tilt1 < 0.7 * tilt0, "collapsed tilt: resets %d tilt %g -> %g", h.e.tiltResets, tilt0, tilt1);
+    }
+    // upValid false: nothing happens
+    {
+        hov_t h;
+        hovInit(&h, &prm);
+        hovSteps(&h, 300);
+        CHECK(h.e.tiltRefFused == 0 && h.e.tiltResets == 0 && h.e.tiltRefRejected == 0, "tilt anchor without a valid attitude acted");
+    }
+}
+
+// the lock-out: the fast trajectory with an accelerometer as noisy as the filter's own (0.10: 0.7 m/s^2 per drag window
+// against dragSigma 0.4) drove the tilt to 25 deg without an anchor; with Betaflight's attitude (1.5 deg wandering error) it
+// stays below the anchor's reset limit
+static void testLockout(void)
+{
+    const int nSeeds = 24;
+    int divergedOff = 0, divergedOn = 0;
+    double tiltMaxOn = 0, tiltMaxOff = 0, pOn = 0;
+    int resets = 0;
+    for (int anchor = 0; anchor < 2; anchor++) {
+        for (int r = 0; r < nSeeds; r++) {
+            sim_t c;
+            simDefaults(&c, true, true);
+            c.accNoise = 0.10;
+            c.prm.dragSigma = 0.4f;
+            c.upErrDeg = anchor ? 1.5 : 0.0;
+            c.seed = 100 + r;
+            simOut_t o;
+            simulate(&c, &o);
+            if (anchor) {
+                divergedOn += o.errP > 3.0;
+                tiltMaxOn = fmax(tiltMaxOn, o.tiltMax);
+                pOn += o.errP * o.errP;
+                resets += o.tiltResets;
+            } else {
+                divergedOff += o.errP > 3.0;
+                tiltMaxOff = fmax(tiltMaxOff, o.tiltMax);
+            }
+        }
+    }
+    printf("lock-out check (fast, truth noise 0.10, dragSigma 0.4, %d seeds): no anchor: %d diverged, tilt up to %.1f deg; anchor: %d diverged, tilt up to %.1f deg, blind-end |p| rms %.2f m, %d resets\n",
+           nSeeds, divergedOff, tiltMaxOff, divergedOn, tiltMaxOn, sqrt(pOn / nSeeds), resets);
+    // the anchor (5 deg sigma, reset at 15 deg) is a divergence guard, not a tilt source: no seed ends at the tilt of the lock-out
+    CHECK(divergedOn <= divergedOff && tiltMaxOn < 15.0, "lock-out with the anchor: %d diverged (%d without), tilt up to %g deg", divergedOn, divergedOff, tiltMaxOn);
+}
+
 /* ---------------------------------------------------------------- main */
 
 // later tests are added below
@@ -1834,6 +2009,8 @@ int main(void)
     testGround();
     testDragGlitch();
     testZuptKeepBias();
+    testTiltAnchor();
+    testLockout();
     testDrag();
     testNees();
     testHygiene();

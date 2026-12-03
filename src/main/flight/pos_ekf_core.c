@@ -475,9 +475,10 @@ static inline void pHt(const float *P, const hRow_t *H, float h[POS_EKF_N])
     }
 }
 
-// one scalar measurement y (innovation of the nominal state) with noise Rm: sequential Joseph update in its O(n^2)
-// form, P <- P - K h' - h K' + S K K' (one triangle, mirrored as it is written); with the optimal gain K = h / S that
-// is P - K h' and only that is computed, the full form stays for the consider updates (a frozen state's zero gain). The error estimate dx accumulates
+// one scalar measurement y (innovation of the nominal state) with noise Rm: Joseph update in its O(n^2) form,
+// P <- P - K h' - h K' + S K K' (one triangle, mirrored as it is written); with the optimal gain K = h / S that is
+// P - K h', which is what is computed. A frozen state (freeze bit) gets gain zero: Schmidt-consider, the same form with
+// that row P_ij - h_i K_j (its variance stays, its covariances with the free states follow). The error estimate dx accumulates
 // over a sequence of updates; the innovation seen by this one is y - H dx. gate2 > 0: refuse when it exceeds gate2 S
 // (nothing is changed then). freeze: bit i set leaves state i alone (Schmidt-consider: its gain is zero, the
 // covariance update stays the general form that is valid for any gain).
@@ -508,26 +509,24 @@ static bool scalarFuseH(posEkf_t *e, const hRow_t *H, const float h[POS_EKF_N], 
     for (int i = 0; i < POS_EKF_N; i++) {
         dx[i] += K[i] * inn;
     }
-    if (!freeze) {
-        // the optimal gain: P - K h' - h K' + S K K' is P - K h' (K = h / S)
-        for (int i = 0; i < POS_EKF_N; i++) {
+    for (int i = 0; i < POS_EKF_N; i++) {
+        float *row = P + i * POS_EKF_N;
+        if ((freeze >> i) & 1u) {
+            // a frozen state: P - K h' - h K' + S K K' with its own gain zero and the optimal one for the others is
+            // P_ij - h_i K_j on its row (Schmidt-consider: the covariances with the free states follow, its variance stays)
+            const float a = -h[i];
+            for (int j = i; j < POS_EKF_N; j++) {
+                const float v = row[j] + a * K[j];
+                row[j] = v;
+                P[j * POS_EKF_N + i] = v;
+            }
+        } else {
             const float a = -K[i];
-            float *row = P + i * POS_EKF_N;
             for (int j = i; j < POS_EKF_N; j++) {
                 const float v = row[j] + a * h[j];
                 row[j] = v;
                 P[j * POS_EKF_N + i] = v;
             }
-        }
-        return true;
-    }
-    for (int i = 0; i < POS_EKF_N; i++) {
-        const float a = -K[i], b = S * K[i] - h[i];
-        float *row = P + i * POS_EKF_N;
-        for (int j = i; j < POS_EKF_N; j++) {
-            const float v = row[j] + a * h[j] + b * K[j];
-            row[j] = v;
-            P[j * POS_EKF_N + i] = v;
         }
     }
     return true;
@@ -544,7 +543,7 @@ static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float ga
 // two independent scalar measurements of the same noise Rm at once (x and y of a position fix): the same update as
 // two sequential scalar ones, with the 2x2 innovation covariance S, K = h S^-1, P <- P - K h', in one pass over P
 static bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], const hRow_t *H1, const float h1[POS_EKF_N],
-                  const float y[2], float Rm, float dx[POS_EKF_N])
+                  const float y[2], float Rm, uint16_t freeze, float dx[POS_EKF_N])
 {
     float *P = &e->P[0][0];
     const float s00 = hDot(H0, h0) + Rm, s11 = hDot(H1, h1) + Rm, s01 = hDot(H0, h1);
@@ -560,15 +559,34 @@ static bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], cons
     for (int i = 0; i < POS_EKF_N; i++) {
         K0[i] = h0[i] * i00 + h1[i] * i01;
         K1[i] = h0[i] * i01 + h1[i] * i11;
+    }
+    if (freeze) {
+        for (int i = 0; i < POS_EKF_N; i++) {
+            if ((freeze >> i) & 1u) {
+                K0[i] = K1[i] = 0.0f;
+            }
+        }
+    }
+#pragma GCC unroll 15
+    for (int i = 0; i < POS_EKF_N; i++) {
         dx[i] += K0[i] * n0 + K1[i] * n1;
     }
     for (int i = 0; i < POS_EKF_N; i++) {
-        const float a0 = -K0[i], a1 = -K1[i];
         float *row = P + i * POS_EKF_N;
-        for (int j = i; j < POS_EKF_N; j++) {
-            const float v = row[j] + a0 * h0[j] + a1 * h1[j];
-            row[j] = v;
-            P[j * POS_EKF_N + i] = v;
+        if ((freeze >> i) & 1u) {
+            const float a0 = -h0[i], a1 = -h1[i];       // a frozen state: see scalarFuseH
+            for (int j = i; j < POS_EKF_N; j++) {
+                const float v = row[j] + a0 * K0[j] + a1 * K1[j];
+                row[j] = v;
+                P[j * POS_EKF_N + i] = v;
+            }
+        } else {
+            const float a0 = -K0[i], a1 = -K1[i];
+            for (int j = i; j < POS_EKF_N; j++) {
+                const float v = row[j] + a0 * h0[j] + a1 * h1[j];
+                row[j] = v;
+                P[j * POS_EKF_N + i] = v;
+            }
         }
     }
     return true;
@@ -656,6 +674,7 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->accThrKSigma = 1.5f;
     p->fixSigma = 0.015f;
     p->fixGate = 5.0f;
+    p->fixGateZ = 20.0f;
     p->fixDelayNoise = 1.0f;
     p->yawSigma = 0.05f;
     p->yawGate = 0.52f;
@@ -675,16 +694,16 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->reanchorResid = 0.02f;
     p->reanchorVelMax = 0.5f;
     p->reanchorLongS = 1.0f;
-    p->reanchorMaxLong = 1.0f;
+    p->reanchorMaxLong = 0.15f;
     p->dragK[0] = 0.75f;
     p->dragK[1] = 0.75f;
     p->dragOff[0] = -0.08f;
     p->dragOff[1] = -0.085f;
     p->dragScale = 0;
     p->dragRpmRef = 25000.0f;
-    p->dragSigma = 0.40f;
+    p->dragSigma = 0.55f;
     p->dragGate = 5.0f;
-    p->dragInnovMax = 1.2f;
+    p->dragInnovMax = 3.0f;
     p->dragDvMax = 0.05f;
     p->dragDecim = 5;
     p->dragEvery = 2;
@@ -694,6 +713,9 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->zuptDecim = 5;
     p->gyroZeroSigma = 0.01f;
     p->levelSigma = 0.02f;
+    p->tiltRefEvery = 50;
+    p->tiltRefSigma = 0.087f;
+    p->tiltResetMax = 0.26f;
     p->initSigmaP = 1.0f;
     p->initSigmaV = 0.2f;
     p->initSigmaTilt = 0.05f;
@@ -786,35 +808,68 @@ void posEkfZeroHorizontalVelocity(posEkf_t *e)
 // ------------------------------------------------------------------------------------------------ decimated updates
 
 // drag: the body x and y specific force of a quad with props is -k v_body (+ bias and offset): a pseudo-measurement
-// of the velocity (through the attitude) and of the accelerometer bias. One axis per call.
+// of the velocity (through the attitude) and of the accelerometer bias. Both axes at once (one 2x2 consider update), or
+// the one that is within the innovation limit.
 static void dragItem(posEkf_t *e)
 {
     const posEkfParams_t *prm = &e->p;
-    const int a = e->dragAxis;
-    e->dragAxis ^= 1u;
     e->dragPend = false;
-    const float u[3] = { e->R[0][a], e->R[1][a], e->R[2][a] };      // body axis a in W
     const float *v = e->vel;
-    const float kD = prm->dragK[a] * e->dragScale;
-    const float vb = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-    const float y = e->dragFm[a] - (-kD * vb + e->ba[a] + prm->dragOff[a]);
-    hRow_t H;
-    H.n = 0;
-    for (int j = 0; j < 3; j++) {
-        hAdd(&H, IV + j, -kD * u[j]);
+    hRow_t H[2];
+    float y[2];
+    bool ok[2];
+    for (int a = 0; a < 2; a++) {
+        const float u[3] = { e->R[0][a], e->R[1][a], e->R[2][a] };      // body axis a in W
+        const float kD = prm->dragK[a] * e->dragScale;
+        const float vb = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+        y[a] = e->dragFm[a] - (-kD * vb + e->ba[a] + prm->dragOff[a]);
+        // (the seven entries without the zero checks of hAdd: this row is built every drag window)
+        static const uint8_t idx[6] = { IV, IV + 1, IV + 2, ITH, ITH + 1, ITH + 2 };
+        const float val[6] = { -kD * u[0], -kD * u[1], -kD * u[2], -kD * (u[1] * v[2] - u[2] * v[1]),
+                               -kD * (u[2] * v[0] - u[0] * v[2]), -kD * (u[0] * v[1] - u[1] * v[0]) };
+        for (int j = 0; j < 6; j++) {
+            H[a].idx[j] = idx[j];
+            H[a].val[j] = val[j];
+        }
+        H[a].idx[6] = (uint8_t)(IBA + a);
+        H[a].val[6] = 1.0f;
+        H[a].n = 7;
+        ok[a] = !(prm->dragInnovMax > 0.0f && fabsf(y[a]) > prm->dragInnovMax);
+        e->dragInnov[a] = y[a];
     }
-    hAdd(&H, ITH + 0, -kD * (u[1] * v[2] - u[2] * v[1]));
-    hAdd(&H, ITH + 1, -kD * (u[2] * v[0] - u[0] * v[2]));
-    hAdd(&H, ITH + 2, -kD * (u[0] * v[1] - u[1] * v[0]));
-    hAdd(&H, IBA + a, 1.0f);
+    const float Rm = sq(prm->dragSigma);
     float dx[POS_EKF_N];
     zeroN(dx);
-    float nis = 0.0f;
-    if ((prm->dragInnovMax > 0.0f && fabsf(y) > prm->dragInnovMax) ||
-        !scalarFuse(e, &H, y, sq(prm->dragSigma), sq(prm->dragGate), DRAG_FREEZE, dx, &nis)) {
-        e->dragRejected++;
+    bool fused = false;
+    if (ok[0] && ok[1]) {
+        float h[2][POS_EKF_N];
+        pHt(&e->P[0][0], &H[0], h[0]);
+        pHt(&e->P[0][0], &H[1], h[1]);
+        const float s00 = hDot(&H[0], h[0]) + Rm, s11 = hDot(&H[1], h[1]) + Rm, s01 = hDot(&H[0], h[1]);
+        const float det = s00 * s11 - s01 * s01;
+        const float nis = (y[0] * y[0] * s11 - 2.0f * y[0] * y[1] * s01 + y[1] * y[1] * s00) / det;
+        e->dragNis = nis;
+        if (det > 0.0f && nis <= 2.0f * sq(prm->dragGate)) {
+            fused = fuse2(e, &H[0], h[0], &H[1], h[1], y, Rm, DRAG_FREEZE, dx);
+            if (fused) {
+                e->dragFused += 2;
+            }
+        } else {
+            e->dragRejected += 2;
+        }
     } else {
-        e->dragFused++;
+        for (int a = 0; a < 2; a++) {
+            float nis = 0.0f;
+            if (ok[a] && scalarFuse(e, &H[a], y[a], Rm, sq(prm->dragGate), DRAG_FREEZE, dx, &nis)) {
+                e->dragFused++;
+                fused = true;
+            } else {
+                e->dragRejected++;
+            }
+            e->dragNis = nis;
+        }
+    }
+    if (fused) {
         // one drag update moves the horizontal velocity and the bias by little
         for (int i = 0; i < 2; i++) {
             if (prm->dragDvMax > 0.0f) {
@@ -825,14 +880,11 @@ static void dragItem(posEkf_t *e)
             }
         }
         applyCorrection(e, dx);
-        covClamp(e);
     }
-    e->dragInnov[a] = y;
-    e->dragNis = nis;
 }
 
-// the first alignment: turn the attitude so that the measured up is up (heading untouched)
-static void alignTilt(posEkf_t *e, const float fm[3], float fn)
+// turn the attitude so that the measured body up vector is up (heading untouched); the tilt starts again with sigma
+static void alignTilt(posEkf_t *e, const float fm[3], float fn, float sigma)
 {
     const float k = 1.0f / fn;
     const float ub[3] = { fm[0] * k, fm[1] * k, fm[2] * k };
@@ -852,9 +904,69 @@ static void alignTilt(posEkf_t *e, const float fm[3], float fn)
     }
     for (int i = 0; i < 2; i++) {
         zeroCross(e->P, ITH + i);
-        e->P[ITH + i][ITH + i] = sq(2.0f * e->p.levelSigma);     // one window's noise is in it: the next ones refine
+        e->P[ITH + i][ITH + i] = sq(sigma);
     }
     e->tiltInit = true;
+}
+
+// the tilt anchored to Betaflight's attitude (a complementary filter on the same IMU: its tilt does not drift off the way
+// a bad drag or vision episode can pull this one): the body up vector R' e3 against Betaflight's, two scalar updates
+// on dth_x, dth_y as one 2x2 gated update, or a hard reset of the tilt when they differ by tiltResetMax
+static void tiltRefItem(posEkf_t *e)
+{
+    const posEkfParams_t *prm = &e->p;
+    e->tiltPend = false;
+    const float *up = e->tiltUp;
+    const float un = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    if (!(un > 0.5f)) {
+        return;
+    }
+    const float iu = 1.0f / un;
+    const float u[3] = { up[0] * iu, up[1] * iu, up[2] * iu };
+    const float cs = u[0] * e->R[2][0] + u[1] * e->R[2][1] + u[2] * e->R[2][2];
+    if (cs < cosf(prm->tiltResetMax)) {
+        alignTilt(e, u, 1.0f, prm->tiltRefSigma);
+        for (int a = 0; a < 3; a++) {
+            e->P[IV + a][IV + a] = maxf(e->P[IV + a][IV + a], sq(0.3f));
+        }
+        e->tiltResets++;
+        return;
+    }
+    hRow_t H[2];
+    float h[2][POS_EKF_N], y[2];
+    for (int i = 0; i < 2; i++) {
+        H[i].n = 0;
+        hAdd(&H[i], ITH, e->R[1][i]);
+        hAdd(&H[i], ITH + 1, -e->R[0][i]);
+        y[i] = u[i] - e->R[2][i];
+        e->tiltRefInnov[i] = y[i];
+    }
+    const float Rm = sq(prm->tiltRefSigma);
+    for (int pass = 0; pass < 2; pass++) {
+        pHt(&e->P[0][0], &H[0], h[0]);
+        pHt(&e->P[0][0], &H[1], h[1]);
+        const float s00 = hDot(&H[0], h[0]) + Rm, s11 = hDot(&H[1], h[1]) + Rm, s01 = hDot(&H[0], h[1]);
+        const float det = s00 * s11 - s01 * s01;
+        const float nis = (y[0] * y[0] * s11 - 2.0f * y[0] * y[1] * s01 + y[1] * y[1] * s00) / det;
+        if (!(det > 0.0f) || nis > 25.0f) {
+            e->tiltRefRejected++;
+            return;
+        }
+        if (pass == 0 && nis > 4.0f) {
+            // the tilt covariance is doubted when Betaflight disagrees by more than 2 sigma (an over-confident drag or
+            // vision episode has collapsed it): raised to what that disagreement implies, then the update runs again
+            const float v = 0.25f * (y[0] * y[0] + y[1] * y[1]);
+            e->P[ITH][ITH] = maxf(e->P[ITH][ITH], v);
+            e->P[ITH + 1][ITH + 1] = maxf(e->P[ITH + 1][ITH + 1], v);
+            continue;
+        }
+        break;
+    }
+    float dx[POS_EKF_N];
+    zeroN(dx);
+    fuse2(e, &H[0], h[0], &H[1], h[1], y, Rm, 0, dx);
+    applyCorrection(e, dx);
+    e->tiltRefFused++;
 }
 
 // on the ground: one of zero velocity x/y/z, zero rotation rate x/y/z, gravity direction x/y per window; the
@@ -870,7 +982,7 @@ static void groundItem(posEkf_t *e)
     fn = sqrtf(fn);
     const bool still = e->gndStill;
     if (still && !e->tiltInit && fn > 1.0f) {
-        alignTilt(e, e->gndFm, fn);
+        alignTilt(e, e->gndFm, fn, 2.0f * prm->levelSigma);     // one window's noise is in it: the next ones refine
         return;
     }
     int idx = e->gndNext;
@@ -925,8 +1037,8 @@ static void windowAccum(posEkf_t *e, const posEkfInput_t *in)
     }
     if (e->accCount == 0) {
         e->accDt = e->accOff = e->accThrMax = e->accRpm = 0.0f;
-        memset(e->accDVel, 0, sizeof(e->accDVel));
-        memset(e->accDTheta, 0, sizeof(e->accDTheta));
+        e->accDVel[0] = e->accDVel[1] = e->accDVel[2] = 0.0f;       // (no memset: newlib's is a slow byte loop)
+        e->accDTheta[0] = e->accDTheta[1] = e->accDTheta[2] = 0.0f;
     }
     e->accDt += in->dt;
     e->accOff += prm->accThrK * maxf(0.0f, in->throttle - prm->accThrKnee) * in->dt;
@@ -1085,7 +1197,7 @@ static bool runFit(const posEkfChan_t *ch, const posEkfParams_t *prm, const int 
 // the policy of a channel's fix (axes ax[0..n-1]): first fix and resets take the position, otherwise the gate. Strict
 // (in flight, settled): a floor and a cap on the gate's variance, a check of the step from the previous fix's
 // innovation, a re-anchor only for a run that is a smooth line (runFit)
-static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool strictFlag, float gateVel,
+static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool strictFlag, float gateVel, float gateSigmas,
                       const float pos[3], const float pc[3], float D, float Rn, float Rd, uint32_t captureUs,
                       uint32_t arrivalUs, hRow_t Hout[2], float hout[2][POS_EKF_N])
 {
@@ -1204,7 +1316,14 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
     for (int i = 0; i < n; i++) {
         ch->prevInnov[ax[i]] = y[i];
     }
-    if (stepBad || (prm->fixGate > 0.0f && nis > sq(prm->fixGate))) {
+    // strict: an absolute distance cap on what a fix may disagree by, in z always, in xy during a refused run (a vision
+    // that is consistent but wrong must stay refused: the guards land the quad)
+    float yn2 = 0.0f;
+    for (int i = 0; i < n; i++) {
+        yn2 += y[i] * y[i];
+    }
+    const bool tooFar = strict && (n == 1 || ch->rejectRun > 0) && prm->refusedGateMax > 0.0f && yn2 > sq(prm->refusedGateMax);
+    if (stepBad || tooFar || (gateSigmas > 0.0f && nis > sq(gateSigmas))) {
         for (int i = 0; i < n; i++) {
             const int a = ax[i];
             if (ch->rejectRun == 0) {
@@ -1369,7 +1488,7 @@ static void fixStage(posEkf_t *e)
         capPos(e, &c, pc);
         hRow_t H[2];
         float h[2][POS_EKF_N];
-        f->decXY = (uint8_t)chanDecide(e, ch, axXY, 2, e->strict, prm->gateVelXy, f->pos, pc, c.D, Rn, Rd,
+        f->decXY = (uint8_t)chanDecide(e, ch, axXY, 2, e->strict, prm->gateVelXy, prm->fixGate, f->pos, pc, c.D, Rn, Rd,
                                        f->captureUs, f->arrivalUs, H, h);
         if (f->decXY == CH_RESET) {
             f->mask |= POS_EKF_FIX_XY;
@@ -1389,7 +1508,7 @@ static void fixStage(posEkf_t *e)
             pHt(&e->P[0][0], &H[i], h[i]);
         }
         const float y[2] = { f->pos[0] - pc[0], f->pos[1] - pc[1] };
-        fuse2(e, &H[0], h[0], &H[1], h[1], y, Rd, dx);
+        fuse2(e, &H[0], h[0], &H[1], h[1], y, Rd, 0, dx);
         if (e->strict && prm->gateVelXy > 0.0f) {
             clampFix(prm, f, dx);
         }
@@ -1408,7 +1527,7 @@ static void fixStage(posEkf_t *e)
         const bool strict = e->strictZ && ch->initialised && prm->gateVelZ > 0.0f;
         hRow_t H[2];
         float h[2][POS_EKF_N];
-        const int dec = chanDecide(e, ch, axZ, 1, e->strictZ, prm->gateVelZ, f->pos, pc, c.D, Rn, Rd, f->captureUs,
+        const int dec = chanDecide(e, ch, axZ, 1, e->strictZ, prm->gateVelZ, prm->fixGateZ, f->pos, pc, c.D, Rn, Rd, f->captureUs,
                                    f->arrivalUs, H, h);
         if (dec == CH_RESET) {
             f->mask |= POS_EKF_FIX_Z;
@@ -1517,6 +1636,8 @@ static void workItem(posEkf_t *e)
         fixStage(e);
     } else if (flushDue) {
         histFlush(e);
+    } else if (e->tiltPend) {
+        tiltRefItem(e);
     } else if (e->dragPend) {
         dragItem(e);
     } else if (e->gndPend) {
@@ -1589,6 +1710,11 @@ void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
     e->lastUs = in->nowUs;
 
     windowAccum(e, in);
+    if (in->upValid && prm->tiltRefEvery && ++e->tiltCnt >= prm->tiltRefEvery) {
+        e->tiltCnt = 0;
+        memcpy(e->tiltUp, in->upBody, sizeof(e->tiltUp));
+        e->tiltPend = true;
+    }
     if (e->blkCount >= POS_EKF_COV_DECIM) {
         covBlock(e);
     } else {
