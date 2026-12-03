@@ -21,9 +21,10 @@
 /*
  * The error-state EKF of the position loop: see pos_ekf_core.h for the model.
  *
- * Scheduling. posEkfPredict does the cheap per-step part (strapdown propagation, ~0.6k instructions) and at most ONE
- * work item per call, so that no call is long and the scheduler is never held up:
- *   1. every POS_EKF_COV_DECIM calls the covariance step F P F' + Q over the block (the F of the block's mean R f), and
+ * Scheduling. posEkfPredict does the cheap per-step part (strapdown propagation, ~0.6k instructions) and per call
+ * n = dt / 4 ms (1..3) work items (one at 250 Hz), so that no call is long and the scheduler is never held up, and the
+ * per-second work is the same when the task runs slower:
+ *   1. every POS_EKF_COV_DT of predicts the covariance step F P F' + Q over the block (the F of the block's mean R f), and
  *      the history entry (+ the lazy history flush every POS_EKF_HIST_FLUSH entries);
  *   2. else the next stage of the oldest queued fix: [heading] -> [xy gate] -> [xy: the x and y rows as one 2x2
  *      update] -> [z] (each stage re-reads the history at the capture time with the corrections made so far, builds
@@ -268,7 +269,11 @@ static void histFlush(posEkf_t *e)
         const int nOld = (int)e->histCount - nNewF;
         for (int i = 0; i < nOld; i++) {
             const int k = (e->histHead - nNewF - i) & HIST_MASK;
-            const float s = (int32_t)(e->histRefUs - e->histUs[k]) * 1e-6f;
+            const int32_t ageUs = (int32_t)(e->histRefUs - e->histUs[k]);
+            if (ageUs > POS_EKF_HIST_SPAN_US) {
+                break;                  // older entries are never read
+            }
+            const float s = ageUs * 1e-6f;
             for (int a = 0; a < 3; a++) {
                 e->histP[k][a] += e->histPoly[0][a] + s * (e->histPoly[1][a] + s * e->histPoly[2][a]);
             }
@@ -358,6 +363,9 @@ static bool capLocate(const posEkf_t *e, uint32_t captureUs, uint32_t arrivalUs,
     uint32_t tc = captureUs;
     if ((int32_t)(tc - e->lastUs) > 0) {
         tc = e->lastUs;
+    }
+    if ((int32_t)(e->lastUs - tc) > POS_EKF_HIST_SPAN_US) {
+        return false;
     }
     if (e->histCount == 0) {
         return true;
@@ -1042,20 +1050,24 @@ static void windowAccum(posEkf_t *e, const posEkfInput_t *in)
         e->accDTheta[0] = e->accDTheta[1] = e->accDTheta[2] = 0.0f;
     }
     e->accDt += in->dt;
-    e->accOff += prm->accThrK * maxf(0.0f, in->throttle - prm->accThrKnee) * in->dt;
-    e->accThrMax = maxf(e->accThrMax, in->throttle);
-    e->accRpm += in->rpm;
+    if (mode == 1) {
+        e->accThrMax = maxf(e->accThrMax, in->throttle);        // disarmed: no throttle in the window
+    } else if (prm->dragScale) {
+        e->accOff += prm->accThrK * maxf(0.0f, in->throttle - prm->accThrKnee) * in->dt;
+        e->accRpm += in->rpm;
+    }
     for (int i = 0; i < 3; i++) {
         e->accDVel[i] += in->dVel[i];
         e->accDTheta[i] += in->dTheta[i];
     }
     e->accCount++;
     const uint8_t need = mode == 1 ? prm->zuptDecim : prm->dragDecim;
-    if (e->accCount < (need ? need : 1)) {
+    if (e->accDt < (need ? need : 1) * POS_EKF_STEP_DT - 1e-4f) {      // a window is `need` steps of 4 ms of time
         return;
     }
-    e->accCount = 0;
     const float iT = 1.0f / e->accDt;
+    const uint8_t winSteps = e->accCount ? e->accCount : 1;
+    e->accCount = 0;
     float fm[3], wm[3], wn2 = 0.0f;
     for (int i = 0; i < 3; i++) {
         fm[i] = e->accDVel[i] * iT;
@@ -1067,7 +1079,7 @@ static void windowAccum(posEkf_t *e, const posEkfInput_t *in)
             return;
         }
         float sc = 1.0f;
-        const float rpm = e->accRpm / (float)(need ? need : 1);
+        const float rpm = e->accRpm / (float)winSteps;
         if (prm->dragScale == 2 && rpm > 0.0f && prm->dragRpmRef > 0.0f) {
             sc = rpm / prm->dragRpmRef;
         } else if (prm->dragScale >= 1) {
@@ -1621,14 +1633,14 @@ static void covBlock(posEkf_t *e)
     }
     e->P[IBA + 2][IBA + 2] += e->blkQbaz;
     covClamp(e);
-    e->blkCount = 0;
     e->blkDt = 0.0f;
     e->blkQbaz = 0.0f;
     e->blkRf[0] = e->blkRf[1] = e->blkRf[2] = 0.0f;
     histPush(e);
 }
 
-static void workItem(posEkf_t *e)
+// one work item (true), or nothing to do (false)
+static bool workItem(posEkf_t *e)
 {
     // the lazy history correction is flushed in a call of its own, before the fix stages when it is overdue
     const bool flushDue = e->histNew >= POS_EKF_HIST_FLUSH;
@@ -1644,7 +1656,10 @@ static void workItem(posEkf_t *e)
         dragItem(e);
     } else if (e->gndPend) {
         groundItem(e);
+    } else {
+        return false;
     }
+    return true;
 }
 
 void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
@@ -1696,7 +1711,6 @@ void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
         e->blkRf[i] += rf[i] * dt;
     }
     e->blkDt += dt;
-    e->blkCount++;
 
     memcpy(e->q, q1, sizeof(q1));
     memcpy(e->R, R1, sizeof(R1));
@@ -1712,14 +1726,27 @@ void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
     e->lastUs = in->nowUs;
 
     windowAccum(e, in);
-    if (in->upValid && prm->tiltRefEvery && ++e->tiltCnt >= prm->tiltRefEvery) {
-        e->tiltCnt = 0;
-        memcpy(e->tiltUp, in->upBody, sizeof(e->tiltUp));
-        e->tiltPend = true;
+    if (in->upValid && prm->tiltRefEvery) {
+        e->tiltAccDt += dt;
+        if (e->tiltAccDt >= prm->tiltRefEvery * POS_EKF_STEP_DT - 1e-4f) {
+            e->tiltAccDt = 0.0f;
+            memcpy(e->tiltUp, in->upBody, sizeof(e->tiltUp));
+            e->tiltPend = true;
+        }
     }
-    if (e->blkCount >= POS_EKF_COV_DECIM) {
+    // work: one item per 4 ms of dt (so 250 items/s however fast the task runs, at most 3 per call); the covariance
+    // step when 14 ms of predicts have accumulated is one of them
+    e->workCredit = minf(e->workCredit + dt * 250.0f, 3.5f);
+    int items = (int)(e->workCredit + 0.02f);
+    items = items > 3 ? 3 : items;
+    e->workCredit -= (float)items;
+    if (e->blkDt >= POS_EKF_COV_DT) {
         covBlock(e);
-    } else {
-        workItem(e);
+        if (--items < 0) {
+            e->workCredit += (float)items;      // (more than the call's credit: the next calls pay it back)
+            items = 0;
+        }
+    }
+    while (items-- > 0 && workItem(e)) {
     }
 }
