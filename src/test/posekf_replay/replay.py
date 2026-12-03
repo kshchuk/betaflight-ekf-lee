@@ -47,7 +47,8 @@ REC = np.dtype([("type", "i4"), ("tag", "i4"), ("t", "f8"), ("f", "f4", 64)])
 PRESETS = {"drag": "dragK=0.6,0.9 dragOff=-0.08,-0.085 dragSigma=0.40 accNoise=0.10 gyroNoise=0.002 accThrK=4.7 "
                    "accThrKnee=0.29"}
 REF = {"ML learned IO 4 s": (10, 31), "plain IMU coast 4 s (label start)": (47, 189)}
-EVENTS = [("20261203_030646_fly", 27.5, 30.3, "bad_fix_030646_27.5-30.3s")]
+EVENTS = [("20261203_030646_fly", 27.5, 30.3, "bad_fix_030646_27.5-30.3s"),
+          ("20261203_030345_fly", 123.0, 138.0, "ekf_xy_divergence_030345")]
 KF_STEP = dict(p=slice(0, 3), v=slice(3, 6))
 EKF_STEP = dict(p=slice(30, 33), v=slice(33, 36))
 
@@ -414,7 +415,7 @@ def main() -> None:
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
     ests = [e for e in a.est.split(",") if e]
-    sets = ([*PRESETS[a.preset].split()] if a.preset else []) + list(a.set)
+    sets = ([*PRESETS[a.preset].split()] if a.preset else []) + [t for x in a.set for t in x.split()]
     G = prep.groups()
     names = list(G.get(a.group, [])) if a.group else []
     if a.group and a.group not in G:
@@ -422,6 +423,7 @@ def main() -> None:
     names += [s for s in a.sessions.split(",") if s]
     if a.events:
         names += [s for s in ["20261203_030646_fly", "20261203_201850_fly"] if s not in names]
+        names += [s for s in ["20261203_030345_fly"] if s not in names and a.group != "hil_score"]
     if not names:
         raise SystemExit("no sessions: --group / --sessions / --events")
     if not DRIVER.exists() or subprocess.run(["make", "-q", "-C", str(HERE)]).returncode:

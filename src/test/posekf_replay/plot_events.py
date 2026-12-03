@@ -12,8 +12,8 @@ for f in sorted(Path(sys.argv[1]).glob("*.npz")):
     d = np.load(f, allow_pickle=False)
     t, fx = d["t"], d["fix_t"]
     w = d["window"]
-    fig, ax = plt.subplots(4, 1, figsize=(10, 10), sharex=True)
-    for a, k, lab in ((ax[0], 2, "z (m)"), (ax[2], 0, "x (m)")):
+    fig, ax = plt.subplots(5, 1, figsize=(10, 12), sharex=True)
+    for a, k, lab in ((ax[0], 2, "z (m)"), (ax[2], 0, "x (m)"), (ax[3], 1, "y (m)")):
         a.plot(t, d["lab_p"][:, k], "k", lw=2, label="VIO label / truth")
         a.plot(t, d["kf_p"][:, k], "C0", label="KF")
         if np.isfinite(d["ekf_p"]).all() and np.abs(d["ekf_p"]).sum() > 0:
@@ -31,7 +31,7 @@ for f in sorted(Path(sys.argv[1]).glob("*.npz")):
     a.plot(t, d["vz_accel"], "C4", ls="--", label="accelerometer climb rate (leaky)")
     a.set_ylabel("vz (m/s)")
     a.legend(ncol=4, fontsize=8)
-    a = ax[3]
+    a = ax[4]
     a.plot(t, np.linalg.norm(d["kf_v"][:, :2], axis=1), "C0", label="KF |v xy|")
     if np.abs(d["ekf_v"]).sum() > 0:
         a.plot(t, np.linalg.norm(d["ekf_v"][:, :2], axis=1), "C3", label="EKF |v xy|")
