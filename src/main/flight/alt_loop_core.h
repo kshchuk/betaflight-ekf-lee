@@ -146,6 +146,10 @@ typedef struct altLoopParams_s {
     float guardVz;          // m/s: the accelerometer's own climb rate (leaky, guardTau) over this
     float guardDv;          // m/s: the estimate's climb rate moved this far from the accelerometer's (leaky)
     float guardTau;         // s
+    float dvTau;            // s: the memory of the fixes' climb-rate corrections (dvLeak's leak)
+    float biasTau;          // s: the low-pass of the bias the corrections are measured against (biasSlow)
+    float guardCmdTau;      // s: the low-pass of the thrust's climb command (the disagreement's second vote)
+    float guardDvAcc;       // m/s^2: a disagreement trips only with the thrust pushing the same way this hard (0 = alone)
     float guardThrAcc;      // m/s^2: thrust asking for this much climb ...
     float guardLowDz;       // m: ... while the estimate is this far under the setpoint (any, landing) ...
     float guardTime;        // s: ... for this long
@@ -245,6 +249,7 @@ typedef struct altLoopCore_s {
     uint8_t guard;          // altLoopGuard_e of the trip (latched with ALT_FS_GUARD)
     float airTime;          // s in FLY or LAND since the last lift-off
     float dvLeak;           // m/s: accelerometer's climb-rate change minus the estimate's (leaky, guardTau)
+    float accCmdLpf;        // m/s^2: the thrust's climb command, low-passed (guardCmdTau), in the air
     float supportTime;      // s held up with thrust that cannot hold it (the floor or a hand carries it)
     float vzEstPrev;
     // external thrust (the position loop, USE_POS_LOOP): used in FLY while fresh
