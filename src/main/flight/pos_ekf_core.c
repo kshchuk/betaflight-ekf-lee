@@ -1138,3 +1138,59 @@ uint8_t posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool ha
     e->lastFixFlags = mask;
     return mask;
 }
+
+// ------------------------------------------------------------------------------------------------ owner write-backs
+// What the loops write into their estimator mirror (the guard trip's climb rate and bias, the lift-off's height and
+// climb-rate correction and variance inflation) reaches the EKF through these (flight/pos_ekf_link.c finds the writes).
+
+// the present state moves by dz, dvz and the up-bias (R ba)_z by dbUp, as the vertical filter's estCorrect at the newest
+// entry: the stored past stays except that entry
+void posEkfSetVertical(posEkf_t *e, float dz, float dvz, float dbUp)
+{
+    e->pos[2] += dz;
+    e->vel[2] += dvz;
+    if (e->histCount) {
+        e->histP[e->histHead][2] += dz;
+    }
+    if (dbUp != 0.0f) {
+        const float lim = e->p.accBiasMax;
+        for (int j = 0; j < 3; j++) {
+            e->ba[j] += dbUp * e->R[2][j];
+            if (lim > 0.0f) {
+                e->ba[j] = e->ba[j] > lim ? lim : (e->ba[j] < -lim ? -lim : e->ba[j]);
+            }
+        }
+    }
+}
+
+// variance floors: varV[i] for the world velocity error of axis i, varBaWorld[i] for the accelerometer bias error seen
+// along world axis i, (R ba)_i (0 = leave). Only ever raises, along the one direction, so P stays positive
+// semi-definite.
+void posEkfInflate(posEkf_t *e, const float varV[3], const float varBaWorld[3])
+{
+    for (int i = 0; i < 3; i++) {
+        if (varV[i] > e->P[3 + i][3 + i]) {
+            e->P[3 + i][3 + i] = varV[i];
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (varBaWorld[i] <= 0.0f) {
+            continue;
+        }
+        const float *u = e->R[i];
+        float cur = 0.0f;
+        for (int a = 0; a < 3; a++) {
+            for (int b = 0; b < 3; b++) {
+                cur += u[a] * e->P[9 + a][9 + b] * u[b];
+            }
+        }
+        if (varBaWorld[i] > cur) {
+            const float d = varBaWorld[i] - cur;
+            for (int a = 0; a < 3; a++) {
+                for (int b = 0; b < 3; b++) {
+                    e->P[9 + a][9 + b] += d * u[a] * u[b];
+                }
+            }
+        }
+    }
+}

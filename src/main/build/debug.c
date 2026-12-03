@@ -122,5 +122,6 @@ const char * const debugModeNames[DEBUG_COUNT] = {
 #endif
 #ifdef USE_POS_LOOP
     "POS_LOOP",
+    "POS_EKF",
 #endif
 };

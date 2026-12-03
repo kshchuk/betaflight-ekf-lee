@@ -139,6 +139,9 @@ static void estReset(altLoopEst_t *e, float z, const altLoopParams_t *p)
 
 void altLoopEstPredict(altLoopEst_t *e, const altLoopParams_t *p, float accUp, float throttle, float dt, uint32_t nowUs)
 {
+    if (e->external) {
+        return;
+    }
     const float a = accUp + altLoopAccOffset(p, throttle) - e->x[2];
     e->x[0] += e->x[1] * dt + 0.5f * a * dt * dt;
     e->x[1] += a * dt;
@@ -278,6 +281,9 @@ static void estRefuse(altLoopEst_t *e, float innov, float gap)
 static bool estFix(altLoopEst_t *e, const altLoopParams_t *p, float z, int j, float R, uint32_t captureUs,
                    uint32_t nowUs)
 {
+    if (e->external) {
+        return false;
+    }
     const float innov = z - e->histZ[j];
     e->lastInnov = innov;
     e->lastRxUs = nowUs;
@@ -327,6 +333,9 @@ static bool estFix(altLoopEst_t *e, const altLoopParams_t *p, float z, int j, fl
 static void estZupt(altLoopEst_t *e, const altLoopParams_t *p, bool freezeBias)
 {
     float dx[3];
+    if (e->external) {
+        return;
+    }
     if (e->count && estUpdate(e, 1, -e->x[1], sq(p->zuptSigma), 0.0f, freezeBias, dx)) {
         estCorrect(e, dx, e->head);
         estClampBias(e, p);
@@ -450,10 +459,10 @@ bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, 
     altLoopEst_t *e = &c->est;
     const altLoopParams_t *p = &c->p;
     const float R = sq(sigma > 0.0f ? sigma : p->fixSigma);
-    if (!e->count) {
+    if (!e->count && !e->external) {
         return false;
     }
-    const int j = estFind(e, captureUs);
+    const int j = e->external ? 0 : estFind(e, captureUs);
     if (j < 0) {
         e->rejected++;
         return false;
@@ -479,10 +488,14 @@ bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, 
         const bool over = p->ceiling > 0.0f && z > c->zGround + p->ceiling + 0.1f;
         if (under || over) {
             e->lastRxUs = nowUs;
-            estRefuse(e, z - e->histZ[j], clampf((int32_t)(captureUs - e->lastFixCapUs) * 1e-6f, 0.0f, 2.0f));
+            estRefuse(e, z - (e->external ? e->x[0] : e->histZ[j]), clampf((int32_t)(captureUs - e->lastFixCapUs) * 1e-6f, 0.0f, 2.0f));
             e->runMin = -1e3f;  // never a re-anchor
             return false;
         }
+    }
+    if (e->external) {
+        // the checks above are the loop's policy; the estimator is the glue's
+        return e->extFix ? e->extFix(e->extCtx, z, captureUs, sigma, nowUs) : false;
     }
     return estFix(e, p, z, j, R, captureUs, nowUs);
 }
@@ -899,6 +912,9 @@ void altLoopEstInit(altLoopEst_t *e, const altLoopParams_t *p, float x0)
 
 bool altLoopEstFuse(altLoopEst_t *e, const altLoopParams_t *p, float z, uint32_t captureUs, float sigma, uint32_t nowUs)
 {
+    if (e->external) {
+        return false;
+    }
     const float R = sq(sigma > 0.0f ? sigma : p->fixSigma);
     if (!e->count) {
         return false;

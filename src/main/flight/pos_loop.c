@@ -156,6 +156,11 @@ void posLoopAccSample(const float accADC[3], uint16_t acc1G)
     accCount++;
 }
 
+struct posLoopCore_s *posLoopGetCore(void)
+{
+    return &core;
+}
+
 void posLoopTask(timeUs_t currentTimeUs)
 {
     const float dt = lastTaskUs ? constrainf(cmpTimeUs(currentTimeUs, lastTaskUs) * 1e-6f, 0.0005f, 0.02f) : 0.002f;

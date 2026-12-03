@@ -45,6 +45,7 @@
 #include "flight/alt_loop.h"
 #endif
 #ifdef USE_POS_LOOP
+#include "flight/pos_ekf.h"
 #include "flight/pos_loop.h"
 #endif
 
@@ -101,6 +102,7 @@ void accUpdate(timeUs_t currentTimeUs)
 #endif
 #ifdef USE_POS_LOOP
     posLoopAccSample(acc.accADC, acc.dev.acc_1G);  // and the position loop, across
+    posEkfAccSample(acc.accADC, acc.dev.acc_1G);   // and the EKF (pos_loop_est = EKF), in the body frame
 #endif
 
     for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {

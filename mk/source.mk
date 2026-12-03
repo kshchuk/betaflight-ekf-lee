@@ -229,7 +229,10 @@ endif
 ifneq ($(filter USE_POS_LOOP,$(OPTIONS))$(findstring -DUSE_POS_LOOP,$(EXTRA_FLAGS)),)
 COMMON_SRC += \
             flight/pos_loop.c \
-            flight/pos_loop_core.c
+            flight/pos_loop_core.c \
+            flight/pos_ekf.c \
+            flight/pos_ekf_link.c \
+            flight/pos_ekf_core.c
 endif
 
 ifneq ($(SIMULATOR_BUILD),yes)

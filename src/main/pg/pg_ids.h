@@ -160,7 +160,8 @@
 #define PG_HIL_SIH_CONFIG           560 // HIL-SIH builds only (USE_HIL_SIH)
 #define PG_ALT_LOOP_CONFIG          561 // USE_ALT_LOOP builds only
 #define PG_POS_LOOP_CONFIG          562 // USE_POS_LOOP builds only
-#define PG_BETAFLIGHT_END           562
+#define PG_POS_EKF_CONFIG           563 // USE_POS_LOOP builds only (pos_loop_est and the EKF's tunables)
+#define PG_BETAFLIGHT_END           563
 
 
 // OSD configuration (subject to change)

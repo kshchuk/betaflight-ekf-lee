@@ -317,6 +317,10 @@ void posLoopCoreFix(posLoopCore_t *c, altLoopCore_t *alt, const float pos[3], bo
                     uint32_t captureUs, float sigma, uint32_t nowUs)
 {
     const posLoopParams_t *p = &c->p;
+    if (c->extFix) {
+        c->extFix(c->extCtx, alt, pos, hasYaw, yaw, captureUs, sigma, nowUs);
+        return;
+    }
     const int32_t gapUs = (int32_t)(p->fixTimeout * 1e6f);
     for (int i = 0; i < 2; i++) {
         altLoopEst_t *e = &c->est[i];
@@ -400,6 +404,9 @@ void posLoopCoreUpdate(posLoopCore_t *c, altLoopCore_t *alt, const posLoopInput_
 
     // heading and attitude in the vision frame
     const float yawBf = atan2f(in->R[1][0], in->R[0][0]);
+    if (c->extFix && c->yawInit) {
+        c->yawOffset = posLoopWrapPi(c->extYaw - yawBf);    // the estimator's heading (vision frame)
+    }
     const float co = cosf(c->yawOffset), so = sinf(c->yawOffset);
     for (int j = 0; j < 3; j++) {
         c->Rv[0][j] = co * in->R[0][j] - so * in->R[1][j];

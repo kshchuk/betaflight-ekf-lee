@@ -62,6 +62,9 @@
 #ifdef USE_HIL_SIH
 #include "hil/hil_sih.h"
 #endif
+#ifdef USE_POS_LOOP
+#include "flight/pos_ekf.h"
+#endif
 
 #if ((TARGET_FLASH_SIZE > 128) && (defined(USE_GYRO_SPI_ICM20601) || defined(USE_GYRO_SPI_ICM20689) || defined(USE_GYRO_SPI_MPU6500)))
 #define USE_GYRO_SLEW_LIMITER
@@ -546,6 +549,9 @@ FAST_CODE void gyroFiltering(timeUs_t currentTimeUs)
         for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
             gyroFilteredDownsampled[axis] = pt1FilterApply(&gyro.imuGyroFilter[axis], gyro.gyroADCf[axis]);
         }
+#ifdef USE_POS_LOOP
+        posEkfGyroSample(gyro.gyroADCf);    // pos_loop_est = EKF: the filtered gyro, deg/s, every PID loop
+#endif
     }
 
 #if !defined(USE_GYRO_OVERFLOW_CHECK) && !defined(USE_YAW_SPIN_RECOVERY)

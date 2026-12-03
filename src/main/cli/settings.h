@@ -150,6 +150,7 @@ typedef enum {
 #endif
 #ifdef USE_POS_LOOP
     TABLE_POS_LOOP_ATT,
+    TABLE_POS_LOOP_EST,
 #endif
     LOOKUP_TABLE_COUNT
 } lookupTableIndex_e;

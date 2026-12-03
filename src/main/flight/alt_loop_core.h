@@ -185,6 +185,12 @@ typedef struct altLoopEst_s {
     float gapAtRun;         // s: the time since the last fused fix when the present run of refused fixes began
     float runMin, runMax;   // m: the run's innovations
     uint32_t lastRxUs;      // when the last fix arrived, fused or not
+    // EKF mode (pos_loop_est = EKF, flight/pos_ekf_link.c): the estimator is elsewhere and these fields are a mirror
+    // of it. The loops read the mirror (and may write x and P: the link carries such writes back); the filter calls
+    // below return at once and a fix that passed the loop's own checks goes to extFix.
+    bool external;
+    bool (*extFix)(void *ctx, float z, uint32_t captureUs, float sigma, uint32_t nowUs);
+    void *extCtx;
 } altLoopEst_t;
 
 typedef struct altLoopHover_s {

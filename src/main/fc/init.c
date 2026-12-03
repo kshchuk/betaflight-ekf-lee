@@ -102,6 +102,7 @@
 #include "flight/alt_loop.h"
 #endif
 #ifdef USE_POS_LOOP
+#include "flight/pos_ekf.h"
 #include "flight/pos_loop.h"
 #endif
 
@@ -885,6 +886,7 @@ void init(void)
 #endif
 #ifdef USE_POS_LOOP
     posLoopInit();
+    posEkfSetup();      // pos_loop_est = EKF takes over both loops' estimators
 #endif
 
 #ifdef USE_RCDEVICE

@@ -171,6 +171,12 @@ typedef struct posLoopCore_s {
     float eR[3];
     float yawErr;
     float blindTime;                // s braking or level in the air
+    // EKF mode (pos_loop_est = EKF, flight/pos_ekf_link.c): est[] mirrors the glue's estimator, the fixes go to extFix
+    // (x, y, z and the vision yaw together) and the heading offset follows the estimator's heading extYaw
+    void (*extFix)(void *ctx, altLoopCore_t *alt, const float pos[3], bool hasYaw, float yaw, uint32_t captureUs,
+                   float sigma, uint32_t nowUs);
+    void *extCtx;
+    float extYaw;
 } posLoopCore_t;
 
 void posLoopParamsDefaults(posLoopParams_t *p);

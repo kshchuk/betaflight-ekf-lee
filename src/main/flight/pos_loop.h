@@ -118,3 +118,4 @@ float posLoopSetpointRate(int axis, float bfSetpoint, float dT); // deg/s, smoot
 float posLoopAngleTarget(int axis);                             // deg, ANGLE; 0 when not ours
 int posLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst);
 bool posLoopTakeQuietReply(void);
+struct posLoopCore_s *posLoopGetCore(void);      // the core, for the EKF's link (pos_loop_est = EKF)

@@ -67,6 +67,7 @@
 #include "flight/alt_loop.h"
 #endif
 #ifdef USE_POS_LOOP
+#include "flight/pos_ekf.h"
 #include "flight/pos_loop.h"
 #endif
 
@@ -473,6 +474,7 @@ task_attribute_t task_attributes[TASK_COUNT] = {
 #endif
 #ifdef USE_POS_LOOP
     [TASK_POS_LOOP] = DEFINE_TASK("POS_LOOP", NULL, NULL, posLoopTask, TASK_PERIOD_HZ(500), TASK_PRIORITY_MEDIUM),
+    [TASK_POS_EKF] = DEFINE_TASK("POS_EKF", NULL, NULL, posEkfTask, TASK_PERIOD_HZ(250), TASK_PRIORITY_MEDIUM),
 #endif
 };
 
@@ -658,5 +660,8 @@ void tasksInit(void)
 #endif
 #ifdef USE_POS_LOOP
     setTaskEnabled(TASK_POS_LOOP, sensors(SENSOR_ACC));
+    // pos_loop_est = EKF: the error-state EKF is the estimator (posEkfSetup ran in init)
+    rescheduleTask(TASK_POS_EKF, TASK_PERIOD_HZ(posEkfRateHz()));
+    setTaskEnabled(TASK_POS_EKF, sensors(SENSOR_ACC) && posEkfIsActive());
 #endif
 }
