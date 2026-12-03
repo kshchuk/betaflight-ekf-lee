@@ -39,7 +39,7 @@
 #define REJECT_RUN_RESET        8           // consecutive gated fixes that reset the height to the fix
 #define IMPACT_WINDOW_S         0.25f
 #define IMPACT_STILL_S          0.08f
-#define DV_LEAK_TAU             1.0f        // s: memory of the fixes' climb-rate corrections (ALT_GUARD_DISAGREE)
+#define DV_LEAK_TAU             2.0f        // s: memory of the fixes' climb-rate corrections (ALT_GUARD_DISAGREE)
 #define SUPPORT_TRIP_S          1.0f        // s held up by the floor in flight before the guard trips
 
 static float sq(float x) { return x * x; }
@@ -108,7 +108,7 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->ceiling = 0.0f;
     p->ceilingMargin = 0.3f;
     p->guardVz = 1.0f;              // the take-off's climb is 0.6 m/s at most
-    p->guardDv = 0.5f;
+    p->guardDv = 0.45f;
     p->guardTau = 2.0f;
     p->guardThrAcc = 1.0f;
     p->guardLowDz = 0.15f;
