@@ -663,6 +663,7 @@ static void testBadFixes(void)
         { F_SHIFT, 0.5f, 0.80f, 0.40f },
         { F_REINIT, -0.6f, 0.80f, 0.50f },
         { F_SIGN, 0.5f, 1.25f, 0.40f },     // reads lower as it climbs: the old loop ran away to the ceiling
+        { F_SIGN, 1.5f, 1.25f, 0.40f },     // the HIL preset's sign=20:1.5: the thrust votes on the disagreement
         { F_SCALE, 2.0f, 0.80f, 0.40f },
         { F_DRIFT, -0.03f, 1.10f, 0.40f },  // not observable without a second height reference: 3 cm/s for 15 s
         { F_HIGH, 2.6f, 2.00f, 0.40f },     // the estimate right, the setpoint over the 2.21 m ceiling

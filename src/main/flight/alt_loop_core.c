@@ -39,7 +39,6 @@
 #define REJECT_RUN_RESET        8           // consecutive gated fixes that reset the height to the fix
 #define IMPACT_WINDOW_S         0.25f
 #define IMPACT_STILL_S          0.08f
-#define DV_LEAK_TAU             2.0f        // s: memory of the fixes' climb-rate corrections (ALT_GUARD_DISAGREE)
 #define SUPPORT_TRIP_S          1.0f        // s held up by the floor in flight before the guard trips
 
 static float sq(float x) { return x * x; }
@@ -110,6 +109,16 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->guardVz = 1.0f;              // the take-off's climb is 0.6 m/s at most
     p->guardDv = 0.45f;
     p->guardTau = 2.0f;
+    p->dvTau = 2.0f;
+    p->biasTau = 2.0f;
+    // the disagreement trips only with the thrust asking for the same way the accelerometer's surplus goes. On the real
+    // good holds (030646 holds 2 and 3, 201850 engagement 1) |dvLeak| peaks at 0.92 m/s with the thrust at hover: 7
+    // false trips at 0.45. With 0.5 m/s^2 of the 1 s mean command none trips and the joint peak min(|dv| / 0.45, |cmd|
+    // / 0.5) is 0.68 of a trip. The sign runaway of the host sim (sign 0.5 and 1.5) pushes the climb thrust: caught at
+    // 1.3-2.3 s with the true height at most 1.07 m (8 seeds). 0.8 lets it reach 1.5 m, 0.4 leaves
+    // 0.83 of a trip on the holds
+    p->guardCmdTau = 1.0f;
+    p->guardDvAcc = 0.5f;
     p->guardThrAcc = 1.0f;
     p->guardLowDz = 0.15f;
     p->guardTime = 0.5f;
@@ -513,8 +522,8 @@ static void disengage(altLoopCore_t *c)
 }
 
 // touchdown while descending: thrust below hover without descent for landTime, or an impact near the floor followed
-// by stillness
-static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, float dt)
+// by stillness (blind: the impact alone, the climb rate is dead reckoning)
+static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, bool blind, float dt)
 {
     const altLoopParams_t *p = &c->p;
     const float vz = c->est.x[1];
@@ -530,7 +539,10 @@ static bool touchdown(altLoopCore_t *c, float cosTilt, bool nearFloor, float dt)
     }
     if (c->impactTime > 0.0f) {
         c->impactTime -= dt;
-        if (fabsf(vz) < 2.0f * p->landVzTol) {
+        // blind, the climb rate is dead reckoning: 20261203_201850 engagement 3 hit the floor at 161.66 s with the
+        // estimate still at -1 m/s (-0.15..-0.27 after the spike), never called it down, and ran the motors at 92 %
+        // of hover on the floor for 2.6 s
+        if (blind || fabsf(vz) < 2.0f * p->landVzTol) {
             c->contactTime += dt * (p->landTime / IMPACT_STILL_S);
         }
     } else if ((lowThrust && notDescending && nearFloor) || floorPush) {
@@ -569,7 +581,7 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
     // of the last second (low-pass, held at a limit or after the trip): what the fixes did to it shows in dvLeak, and
     // the blind landing after a trip starts from it
     if (!(c->failsafe & ALT_FS_GUARD) && fabsf(e->x[2]) < 0.95f * p->biasMax) {
-        c->biasSlow += (e->x[2] - c->biasSlow) * dt / (DV_LEAK_TAU + dt);
+        c->biasSlow += (e->x[2] - c->biasSlow) * dt / (p->biasTau + dt);
     }
     c->airTime = air ? c->airTime + dt : 0.0f;
     if (c->state == ALT_STATE_TAKEOFF) {
@@ -581,7 +593,7 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
         c->vzImu += (a - c->vzImu / p->guardTau) * dt;
         // what the fixes did to the climb rate, directly and through the bias (against its last second's value),
         // against the accelerometer
-        c->dvLeak += (a + e->x[2] - c->biasSlow) * dt - (e->x[1] - c->vzEstPrev) - c->dvLeak * dt / DV_LEAK_TAU;
+        c->dvLeak += (a + e->x[2] - c->biasSlow) * dt - (e->x[1] - c->vzEstPrev) - c->dvLeak * dt / p->dvTau;
         if (c->airTime < 1.5f) {
             c->dvLeak = 0.0f;       // the lift-off's corrections: the estimate converges on the fixes
             c->biasSlow = e->x[2];
@@ -599,18 +611,25 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
     // half hover, the estimate at 0.33 m on the fixes of a height that read the wrong way, and the hover learnt there)
     const float pred = altLoopHoverPredictAcc(p, c->hover.thr, c->thrLag * maxf(in->cosTilt, 0.7f));
     c->supportTime = air && pred < -2.5f && c->accFloorLpf - pred > -0.5f * pred ? c->supportTime + dt : 0.0f;
+    // what the thrust asks of the climb (PUSH: now; the disagreement's vote: its last guardCmdTau)
+    const float aCmd = accForThrust(c, c->thrOut, in->cosTilt);
+    c->accCmdLpf = air ? c->accCmdLpf + (aCmd - c->accCmdLpf) * dt / (p->guardCmdTau + dt) : 0.0f;
     if (!air || (c->failsafe & ALT_FS_GUARD) || c->airTime < 0.5f) {
         c->pushTime = 0.0f;
         return;
     }
     // climb thrust while the estimate says it is too low (landing: any): 20261203_030646 at 29.2 s flew hover x 1.41
     // for 0.8 s on an estimate under the floor
-    const float aCmd = accForThrust(c, c->thrOut, in->cosTilt);
     const bool low = c->state == ALT_STATE_LAND || c->cmdZRef - e->x[0] > p->guardLowDz;
     c->pushTime = aCmd > p->guardThrAcc && low ? c->pushTime + dt : 0.0f;
+    // the accelerometer of this airframe disagrees with good vision by up to 0.9 m/s of dvLeak while the thrust sits at
+    // hover (20261203_030646 holds, 201850 engagement 1: the quad landed on a steady hover); a runaway on bad fixes has
+    // the thrust push the same way the accelerometer's surplus goes. So the disagreement trips with the thrust's vote
+    const bool dvVote = p->guardDvAcc <= 0.0f ||
+                        (c->dvLeak * c->accCmdLpf > 0.0f && fabsf(c->accCmdLpf) > p->guardDvAcc);
     if (p->guardVz > 0.0f && c->vzImu > p->guardVz) {
         guardTrip(c, ALT_GUARD_CLIMB);
-    } else if (p->guardDv > 0.0f && fabsf(c->dvLeak) > p->guardDv) {
+    } else if (p->guardDv > 0.0f && fabsf(c->dvLeak) > p->guardDv && dvVote) {
         guardTrip(c, ALT_GUARD_DISAGREE);
     } else if (p->guardTime > 0.0f && c->pushTime > p->guardTime) {
         guardTrip(c, ALT_GUARD_PUSH);
@@ -791,7 +810,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         }
         if (vzSp >= -0.05f) {
             c->contactTime = c->impactTime = 0.0f;
-        } else if (touchdown(c, in->cosTilt, nearFloor, dt)) {
+        } else if (touchdown(c, in->cosTilt, nearFloor, false, dt)) {
             c->touchdowns++;
             c->thrOut = 0.0f;
             setState(c, ALT_STATE_GROUND);
@@ -840,7 +859,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         }
         // blind, the touchdown detector has only a dead-reckoned climb rate and bias (20261203_030345: 6.6 s skidding
         // on the floor at the band's top, the estimate 11 m under it); by blindLandMax the band has long brought it down
-        if (touchdown(c, in->cosTilt, nearFloor, dt) || (blind && c->blindTime > p->blindLandMax)) {
+        if (touchdown(c, in->cosTilt, nearFloor, blind, dt) || (blind && c->blindTime > p->blindLandMax)) {
             c->touchdowns++;
             c->thrOut = 0.0f;
             if (c->failsafe) {
