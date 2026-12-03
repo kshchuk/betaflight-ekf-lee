@@ -675,7 +675,7 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->gyroNoise = 0.005f;
     p->accBiasNoise = 0.03f;
     p->gyroBiasNoise = 2e-4f;
-    p->accBiasMax = 1.0f;
+    p->accBiasMax = 0.5f;
     p->gyroBiasMax = 0.1f;
     p->accThrK = 4.7f;
     p->accThrKnee = 0.29f;
