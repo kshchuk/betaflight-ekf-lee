@@ -443,7 +443,9 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         memcpy(pin.R, Rfc, sizeof(Rfc));
         posLoopCoreUpdate(&pc, &alt, &pin);
         const float accLow = plant.accK * fmaxf(0.0f, s.thr - plant.accKnee);
-        const float accUp = sfW[2] - 9.80665f - accLow + plant.accNoise * nrand(&seed);
+        // on the floor the floor holds it: the accelerometer reads 1 g up, not the thrust's specific force
+        const float sfUp = s.p[2] <= 0.0f && sfW[2] < 9.80665f ? 9.80665f : sfW[2];
+        const float accUp = sfUp - 9.80665f - accLow + plant.accNoise * nrand(&seed);
         const altLoopInput_t ain = { .dt = dt, .nowUs = now, .accUp = accUp, .cosTilt = s.R[2][2],
                                      .throttleRx = s.hover, .rpm = 0, .armed = true, .modeOk = true,
                                      .rxFailsafe = false };
@@ -664,6 +666,7 @@ static void testBadFixes(void)
         { F_SCALE, 2.0f, 0.80f, 0.40f },
         { F_DRIFT, -0.03f, 1.10f, 0.40f },  // not observable without a second height reference: 3 cm/s for 15 s
         { F_HIGH, 2.6f, 2.00f, 0.40f },     // the estimate right, the setpoint over the 2.21 m ceiling
+        { F_DRIFT, 0.08f, 0.60f, 0.40f },   // reads higher and higher: down onto the floor, which must be noticed
     };
     plant = PLANT_REAL;
     for (unsigned i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
@@ -677,6 +680,10 @@ static void testBadFixes(void)
                L.altState, L.altFs, L.guard, L.posMode);
         CHECK(L.zTrueMax < C[i].zMax && L.xyAway < C[i].xyMax, "bad fixes %s %+.2f: no ceiling, no wall",
               F_NAME[C[i].kind], C[i].amp);
+        if (C[i].kind == F_DRIFT && C[i].amp > 0.0f) {
+            CHECK(fl && L.altState == ALT_STATE_GROUND && L.guard == ALT_GUARD_FLOOR,
+                  "held up by the floor while the estimate flies: the guard lands it");
+        }
     }
     plant = PLANT_IDEAL;
 }

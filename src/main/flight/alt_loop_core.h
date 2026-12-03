@@ -77,7 +77,7 @@ typedef enum {
     ALT_GUARD_NONE = 0,
     ALT_GUARD_CLIMB,        // the accelerometer's own climb rate over guardVz
     ALT_GUARD_PUSH,         // climb thrust for guardTime while the estimate says too low
-    ALT_GUARD_FLOOR,        // the estimate under the floor
+    ALT_GUARD_FLOOR,        // the estimate under the floor, or the quad held up by the floor while it says it flies
     ALT_GUARD_CEILING,      // the estimate at the ceiling
     ALT_GUARD_DISAGREE,     // the fixes moved the climb rate guardDv off the accelerometer's within guardTau
     ALT_GUARD_VISION,       // the fixes timed out while they were there and refused (the vision is elsewhere)
@@ -239,6 +239,7 @@ typedef struct altLoopCore_s {
     uint8_t guard;          // altLoopGuard_e of the trip (latched with ALT_FS_GUARD)
     float airTime;          // s in FLY or LAND since the last lift-off
     float dvLeak;           // m/s: accelerometer's climb-rate change minus the estimate's (leaky, guardTau)
+    float supportTime;      // s held up with thrust that cannot hold it (the floor or a hand carries it)
     float vzEstPrev;
     // external thrust (the position loop, USE_POS_LOOP): used in FLY while fresh
     bool extOn;

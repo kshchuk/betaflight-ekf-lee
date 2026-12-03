@@ -40,6 +40,7 @@
 #define IMPACT_WINDOW_S         0.25f
 #define IMPACT_STILL_S          0.08f
 #define DV_LEAK_TAU             1.0f        // s: memory of the fixes' climb-rate corrections (ALT_GUARD_DISAGREE)
+#define SUPPORT_TRIP_S          1.0f        // s held up by the floor in flight before the guard trips
 
 static float sq(float x) { return x * x; }
 static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
@@ -593,6 +594,11 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
     // no climb thrust near the ceiling
     const bool nearCeiling = p->ceiling > 0.0f && e->x[0] > c->zGround + p->ceiling - 2.0f * p->ceilingMargin;
     c->accUpCap = nearCeiling ? 0.0f : p->accMaxUp;
+    // held up with a thrust that cannot hold it (under 3/4 of hover, the accelerometer far over what that thrust
+    // gives): the floor carries it, wherever the estimate puts it (HIL 20261203 f34f1947_sign: 19 s on the floor at
+    // half hover, the estimate at 0.33 m on the fixes of a height that read the wrong way, and the hover learnt there)
+    const float pred = altLoopHoverPredictAcc(p, c->hover.thr, c->thrLag * maxf(in->cosTilt, 0.7f));
+    c->supportTime = air && pred < -2.5f && c->accFloorLpf - pred > -0.5f * pred ? c->supportTime + dt : 0.0f;
     if (!air || (c->failsafe & ALT_FS_GUARD) || c->airTime < 0.5f) {
         c->pushTime = 0.0f;
         return;
@@ -608,7 +614,7 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
         guardTrip(c, ALT_GUARD_DISAGREE);
     } else if (p->guardTime > 0.0f && c->pushTime > p->guardTime) {
         guardTrip(c, ALT_GUARD_PUSH);
-    } else if (e->x[0] < c->zGround - p->floorMargin) {
+    } else if (e->x[0] < c->zGround - p->floorMargin || c->supportTime > SUPPORT_TRIP_S) {
         guardTrip(c, ALT_GUARD_FLOOR);
     } else if (p->ceiling > 0.0f && e->x[0] > c->zGround + p->ceiling - p->ceilingMargin) {
         guardTrip(c, ALT_GUARD_CEILING);
@@ -791,8 +797,8 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             setState(c, ALT_STATE_GROUND);
             break;
         }
-        // learn hover thrust and rpm in steady flight
-        if (c->stateTime > 0.5f) {
+        // learn hover thrust and rpm in steady flight (not while something holds it up)
+        if (c->stateTime > 0.5f && c->supportTime <= 0.0f) {
             c->hover.sumAcc += c->accCorr;
             c->hover.sumThr += c->thrLag * maxf(in->cosTilt, 0.7f);
             if (++c->hover.n >= HOVER_DECIMATION) {
