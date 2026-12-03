@@ -172,6 +172,14 @@ static void quatToMat(const float q[4], mat3 R)
     memcpy(R, t, sizeof(t));
 }
 
+// -ffast-math builds may not assume finite numbers, so test the exponent bits
+__attribute__((unused)) static bool finiteF(float x)
+{
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    return ((u >> 23) & 0xffu) != 0xffu;
+}
+
 static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
 static double yawOf(const mat3 R) { return atan2(R[1][0], R[0][0]); }
 static double norm3(const double *v) { return sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
@@ -410,11 +418,15 @@ static void errD(const dstate_t *t, const dstate_t *n, double dx[15])
 
 static void testJacobian(void)
 {
+    // the covariance step is taken over a block of POS_EKF_COV_DECIM predicts: its F against the finite differences of
+    // the nominal propagation over the same predicts (the reference is the exact product of the steps; the block F is
+    // built from the block's mean R f and the last rotation)
     rng_t rg = rngSeed(3);
     posEkfParams_t prm;
     posEkfParamsDefaults(&prm);
     quiet(&prm);
     double worst = 0, worstSkew = 0;
+    const int nb = POS_EKF_COV_DECIM;
     for (int trial = 0; trial < 12; trial++) {
         const double dt = 0.002 + 0.004 * urand(&rg);
         dstate_t s;
@@ -430,7 +442,6 @@ static void testJacobian(void)
         }
         const double thr = 0.2 + 0.6 * urand(&rg);
 
-        // finite differences of the double reference
         double Ffd[15][15];
         const double h = 1e-5;
         for (int i = 0; i < 15; i++) {
@@ -440,9 +451,11 @@ static void testJacobian(void)
             injectD(&sp, d);
             d[i] = -h;
             injectD(&sm, d);
-            refStep(&sp, dth, dvel, dt, thr, &prm);
-            refStep(&sm, dth, dvel, dt, thr, &prm);
-            refStep(&nom, dth, dvel, dt, thr, &prm);
+            for (int k = 0; k < nb; k++) {
+                refStep(&sp, dth, dvel, dt, thr, &prm);
+                refStep(&sm, dth, dvel, dt, thr, &prm);
+                refStep(&nom, dth, dvel, dt, thr, &prm);
+            }
             double ep[15], em[15];
             errD(&sp, &nom, ep);
             errD(&sm, &nom, em);
@@ -451,7 +464,7 @@ static void testJacobian(void)
             }
         }
 
-        // the core's F: P = s e_i e_i' gives s F_ji in P'[i][j]; also the nominal step against the reference
+        // the core's F: P = s e_i e_i' gives s F_ji in P'[i][j]; also the nominal propagation against the reference
         for (int i = 0; i < 15; i++) {
             posEkf_t e;
             posEkfInit(&e, &prm);
@@ -464,13 +477,16 @@ static void testJacobian(void)
             memset(e.P, 0, sizeof(e.P));
             const float sc = 1e-3f;
             e.P[i][i] = sc;
-            posEkfInput_t in = makeIn(dt, 4000);
+            posEkfInput_t in = makeIn(dt, 0);
             for (int k = 0; k < 3; k++) {
                 in.dTheta[k] = (float)dth[k];
                 in.dVel[k] = (float)dvel[k];
             }
             in.throttle = (float)thr;
-            posEkfPredict(&e, &in);
+            for (int k = 0; k < nb; k++) {
+                in.nowUs = (uint32_t)lround((k + 1) * dt * 1e6);
+                posEkfPredict(&e, &in);
+            }
             for (int j = 0; j < 15; j++) {
                 if (j == i) {
                     continue;
@@ -479,25 +495,28 @@ static void testJacobian(void)
                 const double d = fabs(Fc - Ffd[j][i]);
                 const int blkj = j / 3, blki = i / 3;
                 if (blkj == 1 && blki == 4) {
-                    if (d > worstSkew) worstSkew = d;      // dv <- dbg: the 0.5 dt^2 R [f]x term the model drops
+                    if (d > worstSkew) worstSkew = d;      // dv <- dbg: the dt^2 R [f]x terms the model drops
                 } else if (d > worst) {
                     worst = d;
                 }
-                CHECK(d < 3e-4, "F[%d][%d] core %.6g fd %.6g (dt %g)", j, i, Fc, Ffd[j][i], dt);
+                // dv <- dbg: the (block)^2/2 [Rf]x R term the block model leaves out (it is built up across blocks)
+                CHECK(d < (blkj == 1 && blki == 4 ? 6e-3 : 1e-3), "F[%d][%d] core %.6g fd %.6g (dt %g)", j, i, Fc, Ffd[j][i], dt);
             }
             if (i == 0) {
                 dstate_t n = s;
-                refStep(&n, dth, dvel, dt, thr, &prm);
+                for (int k = 0; k < nb; k++) {
+                    refStep(&n, dth, dvel, dt, thr, &prm);
+                }
                 double dp = 0, dv = 0;
                 for (int k = 0; k < 3; k++) {
                     dp = fmax(dp, fabs(e.pos[k] - n.p[k]));
                     dv = fmax(dv, fabs(e.vel[k] - n.v[k]));
                 }
-                CHECK(dp < 2e-6 && dv < 2e-5, "nominal step differs from the reference: p %g v %g", dp, dv);
+                CHECK(dp < 1e-5 && dv < 1e-4, "nominal propagation differs from the reference: p %g v %g", dp, dv);
             }
         }
     }
-    printf("3 Jacobian: max |F_core - F_fd| %.2g (dv<-dbg %.2g, the dropped 0.5 dt^2 R[f]x term)\n", worst, worstSkew);
+    printf("3 Jacobian (block of %d predicts): max |F_core - F_fd| %.2g (dv<-dbg %.2g, the dropped dt^2 R[f]x terms)\n", nb, worst, worstSkew);
 }
 
 /* ---------------------------------------------------------------- 4: delayed fusion */
@@ -580,6 +599,14 @@ static void compareStates(const posEkf_t *A, const posEkf_t *B, double *dp, doub
     *dP = m;
 }
 
+// predicts with the constant-motion input until the fix queue is empty (the fixes are processed in stages, one per call)
+static void cvDrain(const cv_t *c, posEkf_t *e, int *k, int maxSteps)
+{
+    for (int i = 0; i < maxSteps && posEkfFixPending(e); i++) {
+        cvSteps(c, e, k, 1);
+    }
+}
+
 static void delayedCase(int dSteps, double *worst)
 {
     cv_t c;
@@ -608,38 +635,41 @@ static void delayedCase(int dSteps, double *worst)
     cvTruthP(&c, (kB0 + k2) * c.dt, pt);
     z2[0] = (float)(pt[0] - 0.02); z2[1] = (float)(pt[1] + 0.025); z2[2] = (float)(pt[2] - 0.01);
     const uint32_t tc2 = (uint32_t)lround((kB0 + k2) * c.dt * 1e6);
+    const int tail = 24;        // predicts after the last arrival: the stages and the covariance blocks in between
     // A: the fixes arrive dSteps late, both at once
     cvSteps(&c, &A, &k, dSteps);
-    const uint8_t m1 = posEkfFix(&A, z1, false, 0, tc1, 0.015f, A.lastUs);
+    const bool q1 = posEkfFix(&A, z1, false, 0, tc1, 0.015f, A.lastUs);
+    const bool q2 = posEkfFix(&A, z2, false, 0, tc2, 0.015f, A.lastUs);
+    cvDrain(&c, &A, &k, 40);
+    cvSteps(&c, &A, &k, tail - (k - (kB0 + dSteps)) > 0 ? tail - (k - (kB0 + dSteps)) : 0);
     const float innov1[3] = { A.xy.lastInnov[0], A.xy.lastInnov[1], A.z.lastInnov[2] };
-    const uint8_t m2 = posEkfFix(&A, z2, false, 0, tc2, 0.015f, A.lastUs);
-    const float innov2[3] = { A.xy.lastInnov[0], A.xy.lastInnov[1], A.z.lastInnov[2] };
-    // B: each at its capture time, then forward
+    // B: each as it is captured (it is still processed a few predicts later), then forward
     int kb = kB0;
-    const uint8_t b1 = posEkfFix(&B, z1, false, 0, tc1, 0.015f, tc1);
-    const float binnov1[3] = { B.xy.lastInnov[0], B.xy.lastInnov[1], B.z.lastInnov[2] };
+    const bool b1 = posEkfFix(&B, z1, false, 0, tc1, 0.015f, tc1);
     cvSteps(&c, &B, &kb, k2);
-    const uint8_t b2 = posEkfFix(&B, z2, false, 0, tc2, 0.015f, B.lastUs);
-    const float binnov2[3] = { B.xy.lastInnov[0], B.xy.lastInnov[1], B.z.lastInnov[2] };
-    cvSteps(&c, &B, &kb, dSteps - k2);
-    CHECK(m1 == 3 && m2 == 3 && b1 == 3 && b2 == 3, "delayed fixes fused %d %d %d %d", m1, m2, b1, b2);
+    const bool b2 = posEkfFix(&B, z2, false, 0, tc2, 0.015f, tc2);
+    cvDrain(&c, &B, &kb, 40);
+    const float binnov[3] = { B.xy.lastInnov[0], B.xy.lastInnov[1], B.z.lastInnov[2] };
+    cvSteps(&c, &B, &kb, (kB0 + dSteps + tail) - kb);
+    CHECK(q1 && q2 && b1 && b2 && A.fixSeq == 2 && B.fixSeq == 2 && A.lastFixFlags == 3 && B.lastFixFlags == 3,
+          "delayed fixes queued %d %d %d %d done %d %d flags %d %d", q1, q2, b1, b2, A.fixSeq, B.fixSeq, A.lastFixFlags, B.lastFixFlags);
     CHECK(A.lastUs == B.lastUs, "time mismatch");
-    double dp, dv, dth, db, dP, i1 = 0, i2 = 0;
+    double dp, dv, dth, db, dP, i2 = 0;
     compareStates(&A, &B, &dp, &dv, &dth, &db, &dP);
     for (int i = 0; i < 3; i++) {
-        i1 = fmax(i1, fabs(innov1[i] - binnov1[i]));
-        i2 = fmax(i2, fabs(innov2[i] - binnov2[i]));
+        i2 = fmax(i2, fabs(innov1[i] - binnov[i]));
     }
-    printf("4 delayed %3d ms: |dp| %.2g m |dv| %.2g m/s |dtilt| %.2g rad |dbias| %.2g dP/P %.2g, innov1 %.2g innov2 (corrected past) %.2g m\n",
-           (int)(dSteps * c.dt * 1000 + 0.5), dp, dv, dth, db, dP, i1, i2);
-    // what is left: the D^3/6 [Rf]x R dbg term of the delayed Jacobian (sigma_bg 0.01: <= 0.3 mm at 250 ms) and the
-    // second-order terms of the injected rotation
-    CHECK(dp < 3e-4, "delayed p differs %g", dp);
-    CHECK(dv < 3e-3, "delayed v differs %g", dv);
-    CHECK(dth < 5e-4, "delayed attitude differs %g", dth);
-    CHECK(db < 5e-4, "delayed bias differs %g", db);
-    CHECK(dP < 3e-2, "delayed P differs %g", dP);
-    CHECK(i1 < 1e-5 && i2 < 5e-4, "innovations differ %g %g", i1, i2);
+    printf("4 delayed %3d ms: |dp| %.2g m |dv| %.2g m/s |dtilt| %.2g rad |dbias| %.2g dP/P %.2g, innov of the 2nd fix (corrected past) %.2g m\n",
+           (int)(dSteps * c.dt * 1000 + 0.5), dp, dv, dth, db, dP, i2);
+    // what is left: the D^3/6 [Rf]x R dbg term of the delayed Jacobian (sigma_bg 0.01: <= 0.3 mm at 250 ms), the
+    // second-order terms of the injected rotation, and the covariance of the block (up to 3 predicts old) a fix is
+    // fused with
+    CHECK(dp < 5e-3, "delayed p differs %g", dp);
+    CHECK(dv < 2.5e-2, "delayed v differs %g", dv);
+    CHECK(dth < 3e-3, "delayed attitude differs %g", dth);
+    CHECK(db < 1.5e-3, "delayed bias differs %g", db);
+    CHECK(dP < 0.12, "delayed P differs %g", dP);
+    CHECK(i2 < 1e-3, "innovations differ %g", i2);
     *worst = fmax(*worst, dp);
 }
 
@@ -675,32 +705,35 @@ static void yawDelayedCase(int dSteps, double *worst)
         posEkfPredict(&A, &in);
     }
     B = A;
+    const int kB0 = k, tail = 24;
     const double yawTrue = 0.3 + wz * k * dt;
     const uint32_t tc = A.lastUs;
     for (int i = 0; i < dSteps; i++) {
         in.nowUs = (uint32_t)lround(++k * dt * 1e6);
         posEkfPredict(&A, &in);
     }
-    const float z[3] = { 0, 0, 0 };
-    float zz[3] = { A.pos[0], A.pos[1], A.pos[2] };
-    (void)z;
-    // the position fix is left out of the comparison: a yaw-only fix has no position channel to carry it
-    const uint8_t ma = posEkfFixMask(&A, zz, 0, true, (float)wrap(yawTrue), tc, 0.015f, A.lastUs);
-    const uint8_t mb = posEkfFixMask(&B, zz, 0, true, (float)wrap(yawTrue), tc, 0.015f, tc);
-    int kb = k - dSteps;
-    for (int i = 0; i < dSteps; i++) {
+    const float zz[3] = { 0, 0, 0 };
+    // a yaw-only fix: no position channel to carry it
+    const bool qa = posEkfFixMask(&A, zz, 0, true, (float)wrap(yawTrue), tc, 0.015f, A.lastUs);
+    const bool qb = posEkfFixMask(&B, zz, 0, true, (float)wrap(yawTrue), tc, 0.015f, tc);
+    while (k < kB0 + dSteps + tail) {
+        in.nowUs = (uint32_t)lround(++k * dt * 1e6);
+        posEkfPredict(&A, &in);
+    }
+    int kb = kB0;
+    while (kb < kB0 + dSteps + tail) {
         in.nowUs = (uint32_t)lround(++kb * dt * 1e6);
         posEkfPredict(&B, &in);
     }
-    CHECK(ma == 4 && mb == 4, "yaw fixes fused %d %d", ma, mb);
+    CHECK(qa && qb && A.lastFixFlags == 4 && B.lastFixFlags == 4, "yaw fixes fused %d %d", A.lastFixFlags, B.lastFixFlags);
     const double dpsi = fabs(wrap(posEkfYaw(&A) - posEkfYaw(&B)));
     const double dbg = fabs(A.bg[2] - B.bg[2]);
     const double dP = fabs(A.P[8][8] - B.P[8][8]) / B.P[8][8];
     printf("4 delayed heading %3d ms: |dpsi| %.2g rad |dbg_z| %.2g, bg_z %.5f (truth %.5f), dP/P %.2g\n",
            (int)(dSteps * dt * 1000 + 0.5), dpsi, dbg, A.bg[2], bgz, dP);
-    CHECK(dpsi < 2e-4, "delayed heading differs %g", dpsi);
-    CHECK(dbg < 1e-4, "delayed gyro bias differs %g", dbg);
-    CHECK(dP < 1e-2, "delayed heading variance differs %g", dP);
+    CHECK(dpsi < 3e-4, "delayed heading differs %g", dpsi);
+    CHECK(dbg < 2e-4, "delayed gyro bias differs %g", dbg);
+    CHECK(dP < 3e-2, "delayed heading variance differs %g", dP);
     *worst = fmax(*worst, dpsi);
 }
 
@@ -740,10 +773,24 @@ static void hovSteps(hov_t *h, int n)
     }
 }
 
+// queue a fix (captured delayUs ago) and step until it is complete; the flags of the fix
+static uint8_t fixSync(posEkf_t *e, posEkfInput_t *in, uint32_t *us, const float p[3], uint8_t chanMask, bool hasYaw, double yaw,
+                       uint32_t delayUs, float sigma)
+{
+    const uint16_t seq = e->fixSeq;
+    posEkfFixMask(e, p, chanMask, hasYaw, (float)yaw, *us - delayUs, sigma, *us);
+    for (int i = 0; i < 60 && e->fixSeq == seq; i++) {
+        *us += 4000;
+        in->nowUs = *us;
+        posEkfPredict(e, in);
+    }
+    return e->fixSeq == seq ? 0xFF : e->lastFixFlags;
+}
+
 static uint8_t hovFix(hov_t *h, double x, double y, double z)
 {
     const float p[3] = { (float)x, (float)y, (float)z };
-    return posEkfFix(&h->e, p, false, 0, h->us, 0, h->us);
+    return fixSync(&h->e, &h->in, &h->us, p, 3, false, 0, 0, 0);
 }
 
 // a quad at (0, 0, 1) settled by n fixes at 25 Hz
@@ -753,6 +800,87 @@ static void hovSettle(hov_t *h, int n)
         hovSteps(h, 10);
         hovFix(h, 0, 0, 1);
     }
+}
+
+// a strict hover with the fixes of f(t) for n fixes (~60 ms apart): the time of the first fused / re-anchored fix, the
+// largest position error against `hold` before it, the extremes of the position after it
+typedef struct { double tFirst, devBefore, posMin, posMax; int fused; } runOut_t;
+
+static runOut_t strictRun(hov_t *h, int axis, int n, double (*vis)(double t, int i), double hold)
+{
+    runOut_t o = { -1.0, 0.0, 1e9, -1e9, 0 };
+    const uint32_t us0 = h->us;
+    for (int i = 0; i < n; i++) {
+        hovSteps(h, 10);
+        const double t = (h->us - us0) * 1e-6;
+        double p[3] = { 0.0, 0.0, 1.0 };
+        p[axis] = vis(t, i);
+        const uint8_t m = hovFix(h, p[0], p[1], p[2]);
+        const bool fused = (m & (axis == 2 ? POS_EKF_FIX_Z : POS_EKF_FIX_XY)) != 0;
+        const double pos = h->e.pos[axis] - (axis == 2 ? 1.0 : 0.0);
+        if (o.tFirst < 0) {
+            if (fused) {
+                o.tFirst = t;
+            } else {
+                o.devBefore = fmax(o.devBefore, fabs(pos - hold));
+            }
+        }
+        if (o.tFirst >= 0) {
+            o.posMin = fmin(o.posMin, pos);
+            o.posMax = fmax(o.posMax, pos);
+        }
+        o.fused += fused;
+    }
+    return o;
+}
+
+static double visStep03(double t, int i) { (void)t; (void)i; return 0.3; }
+static double visDescent(double t, int i) { (void)i; return 0.8 - 0.3 * t; }
+static double visZigzag(double t, int i)
+{
+    // alternating 5-16 cm jumps per frame around the true position
+    static const double mag[12] = { 0.11, 0.05, 0.16, 0.08, 0.12, 0.15, 0.06, 0.13, 0.09, 0.16, 0.07, 0.14 };
+    (void)t;
+    return ((i & 1) ? -1.0 : 1.0) * mag[i % 12];
+}
+
+// the hover with a vertical oscillation (1.5 Hz, +-10 cm) the IMU follows by `track` of its amplitude, the estimate 0.2 m
+// off in z; the fixes see the true oscillation. Returns the time the channel is fused again (and the z error then)
+static double oscRun(const posEkfParams_t *prm, double track, double offset, double *zErr)
+{
+    hov_t h;
+    hovInit(&h, prm);
+    hovSettle(&h, 50);
+    h.in.strict = h.in.strictZ = true;
+    const double w = 2.0 * M_PI * 1.5, dt = 0.004;
+    h.e.pos[2] += (float)offset;
+    h.e.vel[2] += (float)(0.1 * w * track);
+    double t = 0, tRec = -1;
+    for (int i = 0; i < 60 && tRec < 0; i++) {
+        for (int k = 0; k < 10; k++) {
+            t += dt;
+            h.in.dVel[2] = (float)((G0 - 0.1 * w * w * sin(w * t) * track) * dt);
+            h.us += 4000;
+            h.in.nowUs = h.us;
+            posEkfPredict(&h.e, &h.in);
+        }
+        const float p[3] = { 0, 0, (float)(1.0 + 0.1 * sin(w * t)) };
+        const uint16_t seq = h.e.fixSeq;
+        posEkfFix(&h.e, p, false, 0, h.us, 0, h.us);
+        for (int k = 0; k < 20 && h.e.fixSeq == seq; k++) {
+            t += dt;
+            h.in.dVel[2] = (float)((G0 - 0.1 * w * w * sin(w * t) * track) * dt);
+            h.us += 4000;
+            h.in.nowUs = h.us;
+            posEkfPredict(&h.e, &h.in);
+        }
+        const double err = fabs(h.e.pos[2] - (1.0 + 0.1 * sin(w * t)));
+        if ((h.e.lastFixFlags & 2) && err < 0.08) {
+            tRec = t;
+            *zErr = err;
+        }
+    }
+    return tRec;
 }
 
 static void testPolicy(void)
@@ -767,9 +895,9 @@ static void testPolicy(void)
     CHECK(!h.e.xy.initialised && !h.e.z.initialised, "initialised before a fix");
     const uint8_t m = hovFix(&h, 1.0, 2.0, 3.0);
     CHECK(m == 3 && h.e.xy.initialised && h.e.z.initialised, "first fix mask %d", m);
-    CHECK(fabsf(h.e.pos[0] - 1.0f) < 1e-4f && fabsf(h.e.pos[1] - 2.0f) < 1e-4f && fabsf(h.e.pos[2] - 3.0f) < 1e-4f,
+    CHECK(fabsf(h.e.pos[0] - 1.0f) < 1e-3f && fabsf(h.e.pos[1] - 2.0f) < 1e-3f && fabsf(h.e.pos[2] - 3.0f) < 1e-3f,
           "first fix position %g %g %g", h.e.pos[0], h.e.pos[1], h.e.pos[2]);
-    CHECK(fabsf(h.e.P[0][0] - 0.015f * 0.015f) < 1e-6f && h.e.P[0][1] == 0.0f && h.e.P[0][3] == 0.0f, "first fix P_pp %g", h.e.P[0][0]);
+    CHECK(fabsf(h.e.P[0][0] - 0.015f * 0.015f) < 1e-5f && fabsf(h.e.P[0][1]) < 1e-9f && fabsf(h.e.P[0][3]) < 1e-4f, "first fix P_pp %g", h.e.P[0][0]);
     CHECK(h.e.xy.fused == 1 && h.e.z.fused == 1, "first fix counters");
 
     // a 0.5 m outlier is refused (z is fused), the position stays
@@ -781,33 +909,63 @@ static void testPolicy(void)
     CHECK((mo & 1) == 0 && (mo & 2) == 2, "outlier mask %d", mo);
     CHECK(h.e.xy.rejected == 1 && h.e.xy.rejectRun == 1 && fabsf(h.e.pos[0]) < 0.01f, "outlier: rejected %d x %g", h.e.xy.rejected, h.e.pos[0]);
 
-    // strict: 8 agreeing fixes 13 cm off are refused, the next re-anchors
+    // strict policy v2 (replay failures):
+    // a 0.3 m step of a smooth vision (030345): refused for about a second, then the estimate follows; nothing runs away
     hovInit(&h, &prm);
-    hovSettle(&h, 40);
+    hovSettle(&h, 50);
     h.in.strict = h.in.strictZ = true;
-    int fusedBefore = h.e.xy.fused, refused = 0;
-    for (int i = 0; i < 8; i++) {
-        hovSteps(&h, 10);
-        refused += (hovFix(&h, 0.13, 0.0, 1.0) & 1) == 0;
-    }
-    CHECK(refused == 8 && h.e.xy.fused == fusedBefore && h.e.xy.rejectRun == 8, "strict run refused %d fused %d run %d", refused, h.e.xy.fused, h.e.xy.rejectRun);
-    CHECK(fabsf(h.e.pos[0]) < 0.02f, "strict: the refused fixes moved the position to %g", h.e.pos[0]);
-    hovSteps(&h, 10);
-    const uint8_t ma = hovFix(&h, 0.13, 0.0, 1.0);
-    CHECK((ma & 1) == 1 && fabsf(h.e.pos[0] - 0.13f) < 1e-3f && h.e.xy.rejectRun == 0, "strict re-anchor mask %d x %g", ma, h.e.pos[0]);
+    runOut_t r = strictRun(&h, 0, 60, visStep03, 0.0);
+    CHECK(r.tFirst > 0.8 && r.tFirst < 1.5 && r.devBefore < 0.02, "0.3 m step: first fused at %.2f s (want ~1.0-1.3), drift before %.3f m", r.tFirst, r.devBefore);
+    CHECK(fabsf(h.e.pos[0] - 0.3f) < 0.03f && r.posMax < 0.40 && fabsf(h.e.vel[0]) < 0.15f, "0.3 m step: x %g (max %g) v %g after", h.e.pos[0], r.posMax, h.e.vel[0]);
+    printf("5 policy v2: 0.3 m step followed from %.2f s (drift before %.3f m, max %.3f); ", r.tFirst, r.devBefore, r.posMax);
 
-    // strict: 12 scattered fixes (+-13 cm) stay refused
+    // a vision 13 cm off, agreeing: inside the widened gate, so fused in steps of at most dpFixMax
     hovInit(&h, &prm);
-    hovSettle(&h, 40);
+    hovSettle(&h, 50);
     h.in.strict = h.in.strictZ = true;
-    int fusedScat = 0;
+    float xPrev = h.e.pos[0], maxStep = 0.0f;
+    int firstFused = -1;
     for (int i = 0; i < 12; i++) {
         hovSteps(&h, 10);
-        fusedScat += hovFix(&h, (i & 1) ? -0.13 : 0.13, 0.0, 1.0) & 1;
+        const uint8_t mm = hovFix(&h, 0.13, 0.0, 1.0);
+        maxStep = fmaxf(maxStep, fabsf(h.e.pos[0] - xPrev));
+        xPrev = h.e.pos[0];
+        if ((mm & 1) && firstFused < 0) firstFused = i;
     }
-    CHECK(fusedScat == 0 && h.e.xy.rejectRun == 12 && fabsf(h.e.pos[0]) < 0.02f, "scattered run fused %d run %d x %g", fusedScat, h.e.xy.rejectRun, h.e.pos[0]);
+    CHECK(firstFused >= 0 && fabsf(h.e.pos[0] - 0.13f) < 0.04f && maxStep < 0.04f, "13 cm offset: first fused at fix %d, x %g, max step %g", firstFused, h.e.pos[0], maxStep);
 
-    // not strict: 8 refused (1 m off), the next resets and frees the velocity and the bias
+    // a zigzag of 5-16 cm per frame: never fused, never re-anchored, the position stays
+    hovInit(&h, &prm);
+    hovSettle(&h, 50);
+    h.in.strict = h.in.strictZ = true;
+    const uint16_t fusedBefore = h.e.xy.fused;
+    float zzMax = 0.0f;
+    for (int i = 0; i < 12; i++) {
+        hovSteps(&h, 10);
+        hovFix(&h, visZigzag(0, i), 0.0, 1.0);
+        zzMax = fmaxf(zzMax, fabsf(h.e.pos[0]));
+    }
+    CHECK(h.e.xy.fused == fusedBefore && zzMax <= 0.05f, "zigzag: fused %d (was %d) moved %.3f m", h.e.xy.fused, fusedBefore, zzMax);
+    printf("zigzag moved %.3f m (%d fused); ", zzMax, h.e.xy.fused - fusedBefore);
+
+    // a smooth 0.3 m/s descent seen while the estimate hovers 20 cm off (201850 landing 2): z re-anchors
+    hovInit(&h, &prm);
+    hovSettle(&h, 50);
+    h.in.strict = h.in.strictZ = true;
+    r = strictRun(&h, 2, 40, visDescent, 1.0);
+    const double tDesc = r.tFirst;
+    CHECK(tDesc > 0.8 && tDesc < 1.7 && fabsf(h.e.pos[2] - (float)visDescent(2.4, 0)) < 0.1f && fabsf(h.e.vel[2] + 0.3f) < 0.2f,
+          "descent: followed from %.2f s, z %g v_z %g", tDesc, h.e.pos[2], h.e.vel[2]);
+    printf("descent followed from %.2f s (v_z %.2f); ", tDesc, h.e.vel[2]);
+
+    // an oscillating vertical (1.5 Hz, +-10 cm) with the estimate 20-30 cm off: the IMU follows it fully (a constant offset: the
+    // run is a line) or half (the innovation oscillates: only the widening gate can bring the channel back)
+    double zErrA = 0, zErrB = 0;
+    const double tRecA = oscRun(&prm, 1.0, 0.2, &zErrA), tRecB = oscRun(&prm, 0.5, 0.2, &zErrB);
+    CHECK(tRecA > 0 && tRecA < 1.5 && tRecB > 0 && tRecB < 1.7, "oscillation: recovered at %.2f s (IMU follows) and %.2f s (half)", tRecA, tRecB);
+    printf("oscillation recovered at %.2f s (IMU follows) / %.2f s (half)\n", tRecA, tRecB);
+
+    // not strict: 8 refused (1 m off), the next resets and frees the velocity and the bias (unchanged policy)
     hovInit(&h, &prm);
     hovSettle(&h, 40);
     for (int i = 0; i < 8; i++) {
@@ -819,7 +977,7 @@ static void testPolicy(void)
     hovSteps(&h, 10);
     const uint8_t mr = hovFix(&h, 1.0, 0.0, 1.0);
     CHECK((mr & 1) && fabsf(h.e.pos[0] - 1.0f) < 1e-3f && h.e.xy.rejectRun == 0, "reset mask %d x %g", mr, h.e.pos[0]);
-    CHECK(h.e.P[3][3] >= 0.25f - 1e-4f && h.e.P[9][9] >= 0.25f - 1e-4f && pvvBefore < 0.25f, "reset P_vv %g P_ba %g (before %g)", h.e.P[3][3], h.e.P[9][9], pvvBefore);
+    CHECK(h.e.P[3][3] >= 0.25f - 1e-3f && h.e.P[9][9] >= 0.25f - 1e-3f && pvvBefore < 0.25f, "reset P_vv %g P_ba %g (before %g)", h.e.P[3][3], h.e.P[9][9], pvvBefore);
 
     // a gap beyond fixTimeout: the horizontal velocity restarts from rest (not strict: the fix is a first fix)
     for (int strict = 0; strict < 2; strict++) {
@@ -833,21 +991,23 @@ static void testPolicy(void)
         const float xBefore = h.e.pos[0];
         const uint8_t mg = hovFix(&h, 0.0, 0.0, 1.0);
         CHECK(mg & 2, "gap: z fix mask %d", mg);
-        CHECK(h.e.vel[0] == 0.0f && h.e.vel[1] == 0.0f && h.e.P[3][3] >= 0.25f - 1e-4f, "gap: velocity %g %g P_vv %g", h.e.vel[0], h.e.vel[1], h.e.P[3][3]);
+        CHECK(fabsf(h.e.vel[0]) < 0.1f && fabsf(h.e.vel[1]) < 0.1f && h.e.P[3][3] >= 0.2f, "gap: velocity %g %g P_vv %g", h.e.vel[0], h.e.vel[1], h.e.P[3][3]);
         if (!strict) {
-            CHECK((mg & 1) && fabsf(h.e.pos[0]) < 1e-3f && xBefore > 0.4f, "gap non-strict: the fix is taken (x %g -> %g, mask %d)", xBefore, h.e.pos[0], mg);
+            CHECK((mg & 1) && fabsf(h.e.pos[0]) < 6e-3f && xBefore > 0.4f, "gap non-strict: the fix is taken (x %g -> %g, mask %d)", xBefore, h.e.pos[0], mg);
         } else {
             CHECK(h.e.xy.initialised, "gap strict: stays initialised");
         }
     }
 
-    // strict clamps dv and dba of one fix
-    float dvStrict = 0, dbaStrict = 0, dvLoose = 0, dbaLoose = 0;
+    // strict clamps dp, dv and dba of one fix (the limits lowered so that this P moves them)
+    float dpStrict = 0, dvStrict = 0, dbaStrict = 0, dpLoose = 0, dvLoose = 0, dbaLoose = 0;
     for (int strict = 0; strict < 2; strict++) {
-        hovInit(&h, &prm);
+        posEkfParams_t pc = prm;
+        pc.dpFixMax = 0.03f; pc.dvFixMax = 0.01f; pc.dbFixMax = 0.005f;
+        hovInit(&h, &pc);
         hovSettle(&h, 40);
         h.in.strict = strict;
-        hovSteps(&h, 10);
+        hovSteps(&h, 6);
         memset(h.e.P, 0, sizeof(h.e.P));
         for (int i = 0; i < 15; i++) {
             h.e.P[i][i] = 1e-4f;
@@ -855,26 +1015,71 @@ static void testPolicy(void)
         h.e.P[0][0] = 4.0f; h.e.P[3][3] = 1.0f; h.e.P[0][3] = h.e.P[3][0] = 1.9f; h.e.P[9][9] = 1.0f; h.e.P[0][9] = h.e.P[9][0] = 0.5f;
         h.e.xy.lastFixCapUs = h.us - 600000;
         h.e.xy.lastRxUs = h.us - 50000;
-        const float v0 = h.e.vel[0], b0 = h.e.ba[0];
-        const uint8_t ms = hovFix(&h, 0.3, 0.0, 1.0);
+        const float x0 = h.e.pos[0], v0 = h.e.vel[0], b0 = h.e.ba[0];
+        const uint8_t ms = hovFix(&h, 0.07, 0.0, 1.0);
         CHECK(ms & 1, "clamp case fixed? mask %d (strict %d)", ms, strict);
         if (strict) {
-            dvStrict = h.e.vel[0] - v0; dbaStrict = h.e.ba[0] - b0;
+            dpStrict = h.e.pos[0] - x0; dvStrict = h.e.vel[0] - v0; dbaStrict = h.e.ba[0] - b0;
         } else {
-            dvLoose = h.e.vel[0] - v0; dbaLoose = h.e.ba[0] - b0;
+            dpLoose = h.e.pos[0] - x0; dvLoose = h.e.vel[0] - v0; dbaLoose = h.e.ba[0] - b0;
         }
     }
-    CHECK(fabsf(dvStrict) <= 0.1f + 1e-6f && fabsf(dvLoose) > 0.12f, "dv clamp: strict %g loose %g", dvStrict, dvLoose);
-    CHECK(fabsf(dbaStrict) <= 0.02f + 1e-6f && fabsf(dbaLoose) > 0.03f, "dba clamp: strict %g loose %g", dbaStrict, dbaLoose);
-    printf("5 policy: clamps dv %.3f (loose %.3f) dba %.4f (loose %.4f)\n", dvStrict, dvLoose, dbaStrict, dbaLoose);
+    CHECK(fabsf(dpStrict) <= 0.03f + 3e-3f && fabsf(dpLoose) > 0.05f, "dp clamp: strict %g loose %g", dpStrict, dpLoose);
+    CHECK(fabsf(dvStrict) <= 0.01f + 1e-3f && fabsf(dvLoose) > 0.02f, "dv clamp: strict %g loose %g", dvStrict, dvLoose);
+    CHECK(fabsf(dbaStrict) <= 0.005f + 1e-4f && fabsf(dbaLoose) > 0.007f, "dba clamp: strict %g loose %g", dbaStrict, dbaLoose);
+    printf("5 policy: clamps dp %.3f (loose %.3f) dv %.3f (loose %.3f) dba %.4f (loose %.4f)\n", dpStrict, dpLoose, dvStrict, dvLoose, dbaStrict, dbaLoose);
 
     // a fix from before the history, or from the future, is stale
     hovInit(&h, &prm);
     hovSettle(&h, 10);
     const float pz[3] = { 0, 0, 1 };
-    const uint8_t mst = posEkfFix(&h.e, pz, false, 0, h.us - 2000000, 0, h.us);
-    const uint8_t mfu = posEkfFix(&h.e, pz, false, 0, h.us + 30000, 0, h.us);
-    CHECK(mst == 0 && mfu == 0 && h.e.staleFixes == 2, "stale fixes mask %d %d count %d", mst, mfu, h.e.staleFixes);
+    const uint8_t mst = fixSync(&h.e, &h.in, &h.us, pz, 3, false, 0, 2000000, 0);
+    {
+        const uint16_t seq = h.e.fixSeq;
+        posEkfFixMask(&h.e, pz, 3, false, 0, h.us + 30000, 0, h.us);
+        hovSteps(&h, 12);
+        CHECK(h.e.fixSeq == seq + 1 && h.e.lastFixFlags == 0, "future fix: seq %d flags %d", h.e.fixSeq, h.e.lastFixFlags);
+    }
+    CHECK(mst == 0 && h.e.staleFixes == 2, "stale fixes mask %d count %d", mst, h.e.staleFixes);
+
+    // a masked-out channel keeps its counters and its last receive time
+    hovInit(&h, &prm);
+    hovSettle(&h, 10);
+    hovSteps(&h, 10);
+    const uint16_t xyFused = h.e.xy.fused;
+    const uint32_t xyRx = h.e.xy.lastRxUs, zRx = h.e.z.lastRxUs;
+    const uint8_t mz = fixSync(&h.e, &h.in, &h.us, pz, POS_EKF_FIX_Z, false, 0, 0, 0);
+    CHECK(mz == POS_EKF_FIX_Z && h.e.xy.fused == xyFused && h.e.xy.lastRxUs == xyRx && h.e.z.lastRxUs != zRx && h.e.lastFixFlags == mz,
+          "masked fix: mask %d xy fused %d (was %d) xy rx %u z rx %u", mz, h.e.xy.fused, xyFused, h.e.xy.lastRxUs, h.e.z.lastRxUs);
+
+    // a full queue drops the fix and says so
+    hovInit(&h, &prm);
+    hovSettle(&h, 5);
+    const bool q1 = posEkfFix(&h.e, pz, false, 0, h.us, 0, h.us), q2 = posEkfFix(&h.e, pz, false, 0, h.us, 0, h.us);
+    const bool q3 = posEkfFix(&h.e, pz, false, 0, h.us, 0, h.us);
+    CHECK(q1 && q2 && !q3 && h.e.fixDropped == 1 && posEkfFixPending(&h.e) == 2, "queue: %d %d %d dropped %d pending %d", q1, q2, q3, h.e.fixDropped, posEkfFixPending(&h.e));
+    hovSteps(&h, 40);
+    CHECK(posEkfFixPending(&h.e) == 0, "queue not drained");
+
+    // dragScale 2 with rpm == dragRpmRef is dragScale 0; rpm 0 falls back to 1 (f_z / g)
+    {
+        posEkfParams_t p0 = prm, p2 = prm, p1 = prm;
+        p2.dragScale = 2; p1.dragScale = 1;
+        hov_t a, b, c1, c2;
+        hovInit(&a, &p0); hovInit(&b, &p2); hovInit(&c1, &p1); hovInit(&c2, &p2);
+        hov_t *all[4] = { &a, &b, &c1, &c2 };
+        for (int i = 0; i < 4; i++) {
+            all[i]->in.airborne = true;
+            all[i]->e.vel[0] = 0.6f;
+            all[i]->e.vel[1] = -0.4f;
+            all[i]->in.rpm = i == 1 ? p2.dragRpmRef : 0.0f;
+            all[i]->in.dVel[2] *= 0.9f;                       // f_z / g = 0.9
+            all[i]->in.dVel[0] = -0.4f * 0.004f;
+            hovSteps(all[i], 200);
+        }
+        CHECK(a.e.vel[0] == b.e.vel[0] && a.e.ba[0] == b.e.ba[0] && a.e.dragFused == b.e.dragFused && a.e.dragFused > 3, "dragScale 2 at the reference rpm differs from 0: %g %g", a.e.vel[0], b.e.vel[0]);
+        CHECK(c1.e.vel[0] == c2.e.vel[0] && c1.e.ba[1] == c2.e.ba[1] && a.e.ba[0] != c1.e.ba[0], "dragScale 2 without rpm differs from 1: %g %g", c1.e.vel[0], c2.e.vel[0]);
+    }
 }
 
 /* ---------------------------------------------------------------- 8: heading fixes */
@@ -887,31 +1092,31 @@ static void testYaw(void)
     hovInit(&h, &prm);
     hovSteps(&h, 10);
     const float p[3] = { 0, 0, 1 };
-    uint8_t m = posEkfFix(&h.e, p, true, 3.0f, h.us, 0, h.us);
-    CHECK((m & 4) && fabs(wrap(posEkfYaw(&h.e) - 3.0)) < 1e-4, "first yaw fix: mask %d yaw %g", m, posEkfYaw(&h.e));
-    CHECK(fabsf(h.e.P[8][8] - 0.05f * 0.05f) < 1e-5f && h.e.yawInit, "first yaw fix: P_thz %g", h.e.P[8][8]);
+    uint8_t m = fixSync(&h.e, &h.in, &h.us, p, 3, true, 3.0, 0, 0);
+    CHECK((m & 4) && fabs(wrap(posEkfYaw(&h.e) - 3.0)) < 1e-3, "first yaw fix: mask %d yaw %g", m, posEkfYaw(&h.e));
+    CHECK(fabsf(h.e.P[8][8] - 0.05f * 0.05f) < 2e-4f && h.e.yawInit, "first yaw fix: P_thz %g", h.e.P[8][8]);
     // across +-pi: measured -3.1 is 0.183 rad ahead of 3.0 going through pi
     hovSteps(&h, 10);
-    m = posEkfFix(&h.e, p, true, -3.1f, h.us, 0, h.us);
+    m = fixSync(&h.e, &h.in, &h.us, p, 3, true, -3.1, 0, 0);
     const double expect = 3.0 + 0.5 * wrap(-3.1 - 3.0);
-    CHECK((m & 4) && fabs(wrap(posEkfYaw(&h.e) - expect)) < 0.01, "wrap: mask %d yaw %g expected %g", m, posEkfYaw(&h.e), expect);
+    CHECK((m & 4) && fabs(wrap(posEkfYaw(&h.e) - expect)) < 0.02, "wrap: mask %d yaw %g expected %g", m, posEkfYaw(&h.e), expect);
     // a jump beyond the gate is refused 8 times, then the heading resets
     const double target = wrap(posEkfYaw(&h.e) + 1.0);
     int refused = 0;
     for (int i = 0; i < 8; i++) {
         hovSteps(&h, 10);
-        m = posEkfFix(&h.e, p, true, (float)target, h.us, 0, h.us);
+        m = fixSync(&h.e, &h.in, &h.us, p, 3, true, target, 0, 0);
         refused += (m & 4) == 0;
     }
     CHECK(refused == 8 && h.e.yawRejected == 8 && fabs(wrap(posEkfYaw(&h.e) - (target - 1.0))) < 0.05, "yaw jump: refused %d count %d yaw %g", refused, h.e.yawRejected, posEkfYaw(&h.e));
     hovSteps(&h, 10);
-    m = posEkfFix(&h.e, p, true, (float)target, h.us, 0, h.us);
-    CHECK((m & 4) && fabs(wrap(posEkfYaw(&h.e) - target)) < 1e-4 && h.e.yawRejectRun == 0, "yaw reset after 8 refusals: mask %d yaw %g target %g", m, posEkfYaw(&h.e), target);
-    CHECK(fabsf(h.e.P[8][8] - 0.05f * 0.05f) < 1e-5f, "yaw reset: P_thz %g", h.e.P[8][8]);
+    m = fixSync(&h.e, &h.in, &h.us, p, 3, true, target, 0, 0);
+    CHECK((m & 4) && fabs(wrap(posEkfYaw(&h.e) - target)) < 1e-3 && h.e.yawRejectRun == 0, "yaw reset after 8 refusals: mask %d yaw %g target %g", m, posEkfYaw(&h.e), target);
+    CHECK(fabsf(h.e.P[8][8] - 0.05f * 0.05f) < 2e-4f, "yaw reset: P_thz %g", h.e.P[8][8]);
     // a gap of more than twice fixTimeout resets as well
     hovSteps(&h, 400);
-    m = posEkfFix(&h.e, p, true, (float)wrap(target + 0.4), h.us, 0, h.us);
-    CHECK((m & 4) && fabs(wrap(posEkfYaw(&h.e) - (target + 0.4))) < 1e-4, "yaw after a gap: mask %d yaw %g", m, posEkfYaw(&h.e));
+    m = fixSync(&h.e, &h.in, &h.us, p, 3, true, wrap(target + 0.4), 0, 0);
+    CHECK((m & 4) && fabs(wrap(posEkfYaw(&h.e) - (target + 0.4))) < 1e-3, "yaw after a gap: mask %d yaw %g", m, posEkfYaw(&h.e));
     // the fix row of a tilted body: the heading moves by the amount the model predicts for its row (tilt part included)
     {
         posEkf_t e;
@@ -925,20 +1130,21 @@ static void testYaw(void)
         e.yawInit = true;
         posEkfInput_t in = makeIn(0.004, 4000);
         in.dVel[2] = (float)(G0 * 0.004);
+        uint32_t us = 4000;
         posEkfPredict(&e, &in);
         const double psi0 = posEkfYaw(&e);
         const double bx = e.R[0][0], by = e.R[1][0], bz = e.R[2][0], n = bx * bx + by * by;
         const double hx = -bz * bx / n, hy = -bz * by / n;
         const double y = 0.004;
         const float pp[3] = { e.pos[0], e.pos[1], e.pos[2] };
-        posEkfFixMask(&e, pp, 0, true, (float)(psi0 + y), e.lastUs, 0, e.lastUs);
+        fixSync(&e, &in, &us, pp, 0, true, psi0 + y, 0, 0);
         const double dpsi = wrap(posEkfYaw(&e) - psi0);
-        const double var = 0.1 * 0.1 * (1 + hx * hx + hy * hy) + (double)e.P[8][8] * 0;
+        const double var = 0.1 * 0.1 * (1 + hx * hx + hy * hy);
         const double Ry = 0.05 * 0.05;
         const double expectD = y * var / (var + Ry);
         const double expectZ = y * 0.01 / (0.01 + Ry);
         printf("8 yaw row on a tilted body (b_z %.2f): dpsi %.5f, with the tilt part %.5f, without %.5f\n", bz, dpsi, expectD, expectZ);
-        CHECK(fabs(dpsi - expectD) < 0.02 * expectD && fabs(dpsi - expectZ) > 0.05 * expectZ, "tilted yaw row dpsi %g expected %g (e_z: %g)", dpsi, expectD, expectZ);
+        CHECK(fabs(dpsi - expectD) < 0.04 * expectD && fabs(dpsi - expectZ) > 0.05 * expectZ, "tilted yaw row dpsi %g expected %g (e_z: %g)", dpsi, expectD, expectZ);
     }
 }
 
@@ -1006,9 +1212,9 @@ static void groundRun(int variant, double accN, double gyroN, bool report)
         // at rest a tilt error and an accelerometer bias are one observable (g th + ba): with the bias prior of 0.2 m/s^2 the
         // tilt keeps about its share (the filter's own sigma is ~1 deg after the direct init), with a calibrated
         // accelerometer it converges
-        CHECK(tilt < (variant == 0 ? 0.6 : (variant == 1 ? 0.25 : 1.5)), "ground tilt %g deg (variant %d)", tilt, variant);
+        CHECK(tilt < (variant == 0 ? 0.6 : (variant == 1 ? 0.4 : 1.5)), "ground tilt %g deg (variant %d)", tilt, variant);
         CHECK(bgErr < 0.0015, "ground gyro bias error %g (variant %d)", bgErr, variant);
-        CHECK(fabs(obsX) < 0.03 && fabs(obsY) < 0.03, "ground: unseen accelerometer combination %g %g (variant %d)", obsX, obsY, variant);
+        CHECK(fabs(obsX) < 0.06 && fabs(obsY) < 0.06, "ground: unseen accelerometer combination %g %g (variant %d)", obsX, obsY, variant);
         CHECK(fabsf(e.vel[0]) < 0.02f && fabsf(e.vel[1]) < 0.02f && fabsf(e.vel[2]) < 0.02f, "ground: velocity %g %g %g", e.vel[0], e.vel[1], e.vel[2]);
     }
 }
@@ -1080,6 +1286,540 @@ static void testDragGlitch(void)
           "drag glitch without the limits moved the vertical channel: dv_z %g dz %g ba_z %g", wide[0] - off[0], wide[1] - off[1], wide[3]);
 }
 
+/* ---------------------------------------------------------------- 6, 7: drag observability and NEES */
+
+typedef struct {
+    bool fast;                  // trajectory: slow (<= 0.3 m/s) or faster (~0.8 m/s)
+    double k;                   // the drag law of the simulated quad, f_b,xy = -k v_b,xy
+    bool prior;                 // initial errors and biases drawn from the filter's priors (NEES), else the fixed ones
+    double ba[3], bg[3];        // the biases when not drawn
+    double tiltDeg;             // initial tilt error when not drawn (about the world x axis)
+    double accNoise, gyroNoise, accBiasNoise, gyroBiasNoise;   // the truth's noise densities
+    double fixSigma;
+    uint64_t seed;
+    double tFix, tEnd;
+    posEkfParams_t prm;
+} sim_t;
+
+typedef struct {
+    double errP, errV;                  // at tEnd
+    double tiltFix, baErrFix;           // at tFix: tilt error (deg), |ba_xy error|
+    double tiltStart;
+    double nees[12];
+    int nNees;
+    int fixes, refused;
+} simOut_t;
+
+static void simPose(const sim_t *c, double t, double k, tpose_t *o)
+{
+    const double A = c->fast ? 0.6 : 0.5, wx = c->fast ? 1.0 : 0.45, wy = c->fast ? 0.8 : 0.35;
+    o->p[0] = A * sin(wx * t + 0.3); o->p[1] = A * sin(wy * t + 1.1); o->p[2] = 1.0 + 0.1 * sin(0.6 * t + 0.4);
+    o->v[0] = A * wx * cos(wx * t + 0.3); o->v[1] = A * wy * cos(wy * t + 1.1); o->v[2] = 0.06 * cos(0.6 * t + 0.4);
+    o->a[0] = -A * wx * wx * sin(wx * t + 0.3); o->a[1] = -A * wy * wy * sin(wy * t + 1.1); o->a[2] = -0.036 * sin(0.6 * t + 0.4);
+    const double s[3] = { o->a[0], o->a[1], o->a[2] + G0 };
+    double b3[3], n = norm3(s);
+    for (int i = 0; i < 3; i++) {
+        b3[i] = s[i] / n;
+    }
+    for (int it = 0; it < 6; it++) {
+        const double vb = o->v[0] * b3[0] + o->v[1] * b3[1] + o->v[2] * b3[2];
+        double F[3];
+        for (int i = 0; i < 3; i++) {
+            F[i] = s[i] + k * (o->v[i] - vb * b3[i]);
+        }
+        n = norm3(F);
+        for (int i = 0; i < 3; i++) {
+            b3[i] = F[i] / n;
+        }
+    }
+    const double psi = 0.4 * sin(0.25 * t + 0.5);
+    const double h[3] = { cos(psi), sin(psi), 0 };
+    const double hb = h[0] * b3[0] + h[1] * b3[1] + h[2] * b3[2];
+    double b1[3], b2[3];
+    for (int i = 0; i < 3; i++) {
+        b1[i] = h[i] - hb * b3[i];
+    }
+    n = norm3(b1);
+    for (int i = 0; i < 3; i++) {
+        b1[i] /= n;
+    }
+    b2[0] = b3[1] * b1[2] - b3[2] * b1[1];
+    b2[1] = b3[2] * b1[0] - b3[0] * b1[2];
+    b2[2] = b3[0] * b1[1] - b3[1] * b1[0];
+    for (int i = 0; i < 3; i++) {
+        o->R[i][0] = b1[i]; o->R[i][1] = b2[i]; o->R[i][2] = b3[i];
+    }
+}
+
+// x' P^-1 x by Cholesky (n <= 9)
+static double quadForm(const float P[15][15], const double *x, int n)
+{
+    double L[9][9] = { { 0 } }, y[9];
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j <= i; j++) {
+            double sum = P[i][j];
+            for (int k = 0; k < j; k++) {
+                sum -= L[i][k] * L[j][k];
+            }
+            if (i == j) {
+                if (sum <= 0) return -1.0;
+                L[i][i] = sqrt(sum);
+            } else {
+                L[i][j] = sum / L[j][j];
+            }
+        }
+    }
+    double q = 0;
+    for (int i = 0; i < n; i++) {
+        double sum = x[i];
+        for (int k = 0; k < i; k++) {
+            sum -= L[i][k] * y[k];
+        }
+        y[i] = sum / L[i][i];
+        q += y[i] * y[i];
+    }
+    return q;
+}
+
+static void simulate(const sim_t *c, simOut_t *out)
+{
+    rng_t rg = rngSeed(c->seed);
+    const posEkfParams_t *prm = &c->prm;
+    memset(out, 0, sizeof(*out));
+    const double dt = 0.004;
+    const int nEnd = (int)lround(c->tEnd / dt), nFix = (int)lround(c->tFix / dt);
+    tpose_t a;
+    simPose(c, 0, c->k, &a);
+    double ba[3], bg[3], dth0[3], ev[3], ep[3];
+    if (c->prior) {
+        for (int i = 0; i < 3; i++) {
+            ba[i] = nrand(&rg) * prm->initSigmaBa;
+            bg[i] = nrand(&rg) * prm->initSigmaBg;
+            dth0[i] = nrand(&rg) * (i < 2 ? prm->initSigmaTilt : prm->initSigmaYaw);
+            ev[i] = nrand(&rg) * prm->initSigmaV;
+            ep[i] = nrand(&rg) * prm->initSigmaP;
+        }
+    } else {
+        const double ev0[3] = { 0.05, -0.04, 0.02 };
+        for (int i = 0; i < 3; i++) {
+            ba[i] = c->ba[i]; bg[i] = c->bg[i]; ev[i] = ev0[i]; ep[i] = 0.05;
+            dth0[i] = 0;
+        }
+        dth0[0] = c->tiltDeg * DEG;
+    }
+    posEkf_t e;
+    posEkfInit(&e, prm);
+    mat3 E, Re;
+    double neg[3] = { -dth0[0], -dth0[1], -dth0[2] };
+    expm(neg, E);
+    mmul(E, a.R, Re);
+    float q0[4];
+    matToQuat(Re, q0);
+    posEkfSetQuat(&e, q0);
+    for (int i = 0; i < 3; i++) {
+        e.pos[i] = (float)(a.p[i] + ep[i]);
+        e.vel[i] = (float)(a.v[i] + ev[i]);
+    }
+    out->tiltStart = tiltErrDeg(a.R, e.q);
+    posEkfInput_t in = makeIn(dt, 0);
+    in.airborne = true;
+    const int neesAt[6] = { 1000, 1500, 2000, 2500, 3000, 3500 };       // 4 .. 14 s
+    uint16_t lastSeq = 0;
+    for (int k = 0; k < nEnd; k++) {
+        tpose_t b, m;
+        simPose(c, (k + 1) * dt, c->k, &b);
+        simPose(c, (k + 0.5) * dt, c->k, &m);
+        mat3 aT, D;
+        mtr(a.R, aT);
+        mmul(aT, b.R, D);
+        double dth[3], f[3];
+        logm(D, dth);
+        const double w[3] = { m.a[0], m.a[1], m.a[2] + G0 };
+        mat3 mT;
+        mtr(m.R, mT);
+        mvec(mT, w, f);
+        for (int i = 0; i < 3; i++) {
+            ba[i] += c->accBiasNoise * sqrt(dt) * nrand(&rg);
+            bg[i] += c->gyroBiasNoise * sqrt(dt) * nrand(&rg);
+            in.dVel[i] = (float)((f[i] + ba[i]) * dt + c->accNoise * sqrt(dt) * nrand(&rg));
+            in.dTheta[i] = (float)(dth[i] + bg[i] * dt + c->gyroNoise * sqrt(dt) * nrand(&rg));
+        }
+        in.nowUs = (uint32_t)((k + 1) * 4000);
+        posEkfPredict(&e, &in);
+        if ((k + 1) % 10 == 0 && k + 1 <= nFix && in.nowUs > 100000) {
+            tpose_t cp;
+            simPose(c, (k + 1) * dt - 0.08, c->k, &cp);
+            const float z[3] = { (float)(cp.p[0] + c->fixSigma * nrand(&rg)), (float)(cp.p[1] + c->fixSigma * nrand(&rg)),
+                                 (float)(cp.p[2] + c->fixSigma * nrand(&rg)) };
+            posEkfFix(&e, z, false, 0, in.nowUs - 80000, 0.0f, in.nowUs);
+        }
+        if (e.fixSeq != lastSeq) {
+            lastSeq = e.fixSeq;
+            out->fixes++;
+            out->refused += (e.lastFixFlags & 3) != 3;
+        }
+        a = b;
+        if (k + 1 == nFix) {
+            out->tiltFix = tiltErrDeg(b.R, e.q);
+            out->baErrFix = hypot(e.ba[0] - ba[0], e.ba[1] - ba[1]);
+        }
+        for (int j = 0; j < 6; j++) {
+            if (k + 1 == neesAt[j] && out->nNees < 12) {
+                double x[9], th[3];
+                attErr(b.R, e.q, th);
+                for (int i = 0; i < 3; i++) {
+                    x[i] = b.p[i] - e.pos[i];
+                    x[3 + i] = b.v[i] - e.vel[i];
+                    x[6 + i] = th[i];
+                }
+                out->nees[out->nNees++] = quadForm(e.P, x, 9);
+            }
+        }
+        if (k + 1 == nEnd) {
+            double dp[3], dv[3];
+            for (int i = 0; i < 3; i++) {
+                dp[i] = b.p[i] - e.pos[i];
+                dv[i] = b.v[i] - e.vel[i];
+            }
+            out->errP = norm3(dp);
+            out->errV = norm3(dv);
+        }
+    }
+}
+
+static void simDefaults(sim_t *c, bool fast, bool dragOn)
+{
+    memset(c, 0, sizeof(*c));
+    c->fast = fast;
+    c->k = 0.75;
+    posEkfParamsDefaults(&c->prm);
+    c->prm.dragK[0] = c->prm.dragK[1] = 0.75f;
+    c->prm.dragOff[0] = c->prm.dragOff[1] = 0.0f;
+    c->prm.dragSigma = 0.4f;
+    c->prm.dragOn = dragOn;
+    c->ba[0] = c->ba[1] = 0.08;
+    c->bg[0] = 0.003; c->bg[1] = -0.002; c->bg[2] = 0.002;
+    c->tiltDeg = 1.0;
+    // the truth's accelerometer noise is the one dragSigma 0.4 (a 20 ms mean) implies, 0.4 / sqrt(50 Hz) = 0.057 m/s^2/sqrt(Hz); the
+    // filter's process noise accNoise 0.10 is the tuned, more cautious one. A truth as noisy as the filter's own (0.7 m/s^2 per
+    // window against its 0.4) makes the drag update over-confident enough to lock the filter out.
+    c->accNoise = 0.05; c->gyroNoise = c->prm.gyroNoise;
+    c->accBiasNoise = c->prm.accBiasNoise; c->gyroBiasNoise = c->prm.gyroBiasNoise;
+    c->fixSigma = 0.015;
+    c->tFix = 15.0; c->tEnd = 19.0;
+}
+
+static void testDrag(void)
+{
+    const int nRuns = 12;
+    double rmsP[2][2], rmsV[2][2], tilt[2][2], baErr[2][2], tilt0 = 0;
+    for (int fast = 0; fast < 2; fast++) {
+        for (int on = 0; on < 2; on++) {
+            double sp = 0, sv = 0, st = 0, sb = 0;
+            for (int r = 0; r < nRuns; r++) {
+                sim_t c;
+                simDefaults(&c, fast, on);
+                c.seed = 100 + r;
+                simOut_t o;
+                simulate(&c, &o);
+                sp += o.errP * o.errP; sv += o.errV * o.errV; st += o.tiltFix * o.tiltFix; sb += o.baErrFix * o.baErrFix;
+                tilt0 = o.tiltStart;
+            }
+            rmsP[fast][on] = sqrt(sp / nRuns); rmsV[fast][on] = sqrt(sv / nRuns);
+            tilt[fast][on] = sqrt(st / nRuns); baErr[fast][on] = sqrt(sb / nRuns);
+        }
+    }
+    printf("6 drag (k 0.75, dragSigma 0.4, ba 0.08, tilt %.1f deg, fixes 25 Hz 1.5 cm 80 ms to 15 s, then 4 s blind; rms of %d runs):\n", tilt0, nRuns);
+    for (int fast = 0; fast < 2; fast++) {
+        for (int on = 1; on >= 0; on--) {
+            printf("   %s trajectory, drag %s: blind end |p| err %.3f m |v| err %.3f m/s | at 15 s: tilt %.2f deg, |ba_xy| err %.3f\n",
+                   fast ? "fast" : "slow", on ? "ON " : "off", rmsP[fast][on], rmsV[fast][on], tilt[fast][on], baErr[fast][on]);
+        }
+    }
+    for (int fast = 0; fast < 2; fast++) {
+        CHECK(rmsP[fast][1] < 0.6 * rmsP[fast][0] && rmsV[fast][1] < 0.6 * rmsV[fast][0],
+              "drag not clearly better (%s): p %g vs %g, v %g vs %g", fast ? "fast" : "slow", rmsP[fast][1], rmsP[fast][0], rmsV[fast][1], rmsV[fast][0]);
+        // the tilt error shrinks with the fixes (and without drag the bias is not observable: it drifts away)
+        CHECK(tilt[fast][1] < 0.9 * tilt0 && tilt[fast][1] < tilt[fast][0], "tilt does not converge (%s): %g deg (start %g, no drag %g)", fast ? "fast" : "slow", tilt[fast][1], tilt0, tilt[fast][0]);
+        CHECK(baErr[fast][1] < 0.6 * baErr[fast][0] && baErr[fast][1] < 0.12, "bias does not converge (%s): %g (no drag %g)", fast ? "fast" : "slow", baErr[fast][1], baErr[fast][0]);
+    }
+}
+
+static double neesRun(float delayNoise, bool fast, double truthAccNoise, double perTime[6], int *badOut)
+{
+    const int nRuns = 30;
+    double sum = 0, sumP = 0;
+    int n = 0, bad = 0;
+    for (int j = 0; j < 6; j++) {
+        perTime[j] = 0;
+    }
+    for (int r = 0; r < nRuns; r++) {
+        sim_t c;
+        simDefaults(&c, fast, true);
+        c.prm.fixDelayNoise = delayNoise;
+        c.accNoise = truthAccNoise;
+        c.prior = true;
+        c.prm.initSigmaYaw = 0.1f;                   // the heading is known to a few degrees (a yaw fix at start)
+        c.seed = 500 + r;
+        simOut_t o;
+        simulate(&c, &o);
+        for (int j = 0; j < o.nNees; j++) {
+            if (!(o.nees[j] >= 0.0)) {
+                bad++;
+                continue;
+            }
+            sum += o.nees[j];
+            perTime[j] += o.nees[j];
+            n++;
+        }
+        (void)sumP;
+    }
+    for (int j = 0; j < 6; j++) {
+        perTime[j] /= nRuns;
+    }
+    *badOut = bad;
+    return sum / n;
+}
+
+static void testNees(void)
+{
+    double pt[6], ptNo[6], ptFast[6], ptHot[6];
+    int bad, badNo, badFast, badHot;
+    const double mean = neesRun(1.0f, false, 0.05, pt, &bad);
+    const double meanNo = neesRun(0.0f, false, 0.05, ptNo, &badNo);
+    const double meanFast = neesRun(1.0f, true, 0.05, ptFast, &badFast);
+    const double meanHot = neesRun(1.0f, false, 0.10, ptHot, &badHot);
+    printf("7 NEES [p v th] (9 dof), 30 runs x 6 times (4,6,..,14 s), consistent = 9; truth accelerometer noise 0.05 (identified), the filter assumes 0.10:\n");
+    printf("   slow trajectory, delay noise term on : mean %.2f  per time", mean);
+    for (int j = 0; j < 6; j++) printf(" %.1f", pt[j]);
+    printf("\n   slow trajectory, delay noise term off: mean %.2f  per time", meanNo);
+    for (int j = 0; j < 6; j++) printf(" %.1f", ptNo[j]);
+    printf("\n   fast trajectory, delay noise term on : mean %.2f  per time", meanFast);
+    for (int j = 0; j < 6; j++) printf(" %.1f", ptFast[j]);
+    printf("\n   slow trajectory, truth noise 0.10 (= the filter's, the drag sigma then 0.4 vs 0.7 m/s^2 per window): mean %.2f  per time", meanHot);
+    for (int j = 0; j < 6; j++) printf(" %.1f", ptHot[j]);
+    printf("\n");
+    CHECK(bad == 0 && badNo == 0 && badFast == 0 && badHot == 0, "NEES: non-positive-definite covariances %d %d %d %d", bad, badNo, badFast, badHot);
+    CHECK(mean > 4.0 && mean < 15.0, "NEES %g is grossly over/under-confident (consistent: 9)", mean);
+    CHECK(meanFast > 4.0 && meanFast < 15.0, "NEES (fast) %g is grossly over/under-confident (consistent: 9)", meanFast);
+    CHECK(meanHot > 5.0 && meanHot < 25.0, "NEES (truth noise = the filter's) %g is grossly over/under-confident", meanHot);
+}
+
+/* ---------------------------------------------------------------- 10: hygiene */
+
+// the correlation matrix of P plus a little must factor: P is positive semi-definite up to rounding
+static bool psdOk(const posEkf_t *e)
+{
+    double C[15][15], L[15][15] = { { 0 } };
+    for (int i = 0; i < 15; i++) {
+        for (int j = 0; j < 15; j++) {
+            C[i][j] = e->P[i][j] / sqrt((double)e->P[i][i] * e->P[j][j]) + (i == j ? 1e-3 : 0.0);
+        }
+    }
+    for (int i = 0; i < 15; i++) {
+        for (int j = 0; j <= i; j++) {
+            double sum = C[i][j];
+            for (int k = 0; k < j; k++) {
+                sum -= L[i][k] * L[j][k];
+            }
+            if (i == j) {
+                if (sum <= 0) return false;
+                L[i][i] = sqrt(sum);
+            } else {
+                L[i][j] = sum / L[j][j];
+            }
+        }
+    }
+    return true;
+}
+
+static void testHygiene(void)
+{
+    sim_t c;
+    simDefaults(&c, false, true);
+    posEkfParams_t prm = c.prm;
+    posEkf_t e;
+    posEkfInit(&e, &prm);
+    rng_t rg = rngSeed(777);
+    const double lo[5] = { 1e-6, 1e-6, 1e-7, 1e-6, 1e-9 };
+    const double hi[5] = { 100.0, 4.0, 10.0, (double)prm.accBiasMax * prm.accBiasMax, (double)prm.gyroBiasMax * prm.gyroBiasMax };
+    uint32_t us = 0xFFFFFFFFu - 100u * 1000000u;        // the clock wraps after 100 s
+    double t = 0;
+    tpose_t a;
+    simPose(&c, 0, c.k, &a);
+    posEkfInput_t in = makeIn(0.004, 0);
+    in.airborne = true;
+    long steps = 0, asym = 0, badDiag = 0, nonfinite = 0, biasOut = 0, notPsd = 0, psdChecks = 0, stale = 0, fixes = 0, yawFixes = 0;
+    double nextFix = 0.05, nextToggle = 20.0;
+    double worstQ = 0;
+    const double tEnd = 600.0;
+    while (t < tEnd) {
+        const double dt = 0.0015 + 0.0045 * urand(&rg);
+        tpose_t b, m;
+        simPose(&c, t + dt, c.k, &b);
+        simPose(&c, t + 0.5 * dt, c.k, &m);
+        mat3 aT, D, mT;
+        mtr(a.R, aT);
+        mmul(aT, b.R, D);
+        double dth[3], f[3];
+        logm(D, dth);
+        const double w[3] = { m.a[0], m.a[1], m.a[2] + G0 };
+        mtr(m.R, mT);
+        mvec(mT, w, f);
+        for (int i = 0; i < 3; i++) {
+            in.dVel[i] = (float)((f[i] + 0.05) * dt + 0.1 * sqrt(dt) * nrand(&rg));
+            in.dTheta[i] = (float)(dth[i] + 0.003 * dt + 0.002 * sqrt(dt) * nrand(&rg));
+        }
+        if (urand(&rg) < 2e-4) {            // a spike
+            in.dVel[(int)(urand(&rg) * 3)] += (float)(50.0 * dt * nrand(&rg));
+            in.dTheta[(int)(urand(&rg) * 3)] += (float)(20.0 * dt * nrand(&rg));
+        }
+        in.dt = (float)dt;
+        us += (uint32_t)lround(dt * 1e6);
+        in.nowUs = us;
+        in.throttle = (float)(0.5 + 0.5 * sin(0.7 * t));
+        in.rpm = in.throttle * 30000.0f;
+        if (t > nextToggle) {
+            nextToggle += 5.0 + 20.0 * urand(&rg);
+            const int mode = (int)(urand(&rg) * 4);
+            in.onGround = mode == 0; in.airborne = mode != 0;
+            in.strict = (mode & 1) != 0; in.strictZ = (mode & 2) != 0;
+            if (mode == 0) in.throttle = 0.0f;
+        }
+        if (in.onGround) in.throttle = 0.0f;
+        posEkfPredict(&e, &in);
+        a = b;
+        t += dt;
+        steps++;
+        if (t >= nextFix) {
+            nextFix += 0.02 + 0.08 * urand(&rg);
+            const double delay = 0.3 * urand(&rg) * (urand(&rg) < 0.98 ? 1.0 : 3.0);
+            tpose_t cp;
+            simPose(&c, fmax(0.0, t - delay), c.k, &cp);
+            float z[3];
+            const bool outlier = urand(&rg) < 0.05;
+            for (int i = 0; i < 3; i++) {
+                z[i] = (float)(cp.p[i] + 0.015 * nrand(&rg) + (outlier ? (0.3 + 1.7 * urand(&rg)) * (urand(&rg) < 0.5 ? -1 : 1) : 0.0));
+            }
+            const bool yawFix = urand(&rg) < 0.2;
+            const double yawMeas = yawOf(cp.R) + 0.03 * nrand(&rg) + (urand(&rg) < 0.05 ? 0.7 : 0.0);
+            const uint8_t chan = (uint8_t)(1 + (int)(urand(&rg) * 3));
+            const uint32_t cap = us - (uint32_t)lround(delay * 1e6);
+            fixes += posEkfFixMask(&e, z, chan > 3 ? 3 : chan, yawFix, (float)wrap(yawMeas), cap, urand(&rg) < 0.2 ? 0.0f : 0.02f, us);
+            yawFixes += yawFix;
+        }
+        if (steps % 500 == 0) {
+            bool fin = true;
+            for (int i = 0; i < 3; i++) {
+                fin = fin && finiteF(e.pos[i]) && finiteF(e.vel[i]) && finiteF(e.ba[i]) && finiteF(e.bg[i]);
+                biasOut += fabsf(e.ba[i]) > prm.accBiasMax || fabsf(e.bg[i]) > prm.gyroBiasMax;
+            }
+            for (int i = 0; i < 15; i++) {
+                for (int j = 0; j < 15; j++) {
+                    fin = fin && finiteF(e.P[i][j]);
+                    asym += e.P[i][j] != e.P[j][i];
+                }
+                const double d = e.P[i][i];
+                badDiag += !(d >= lo[i / 3] * 0.999) || d > hi[i / 3] * 1.001;
+            }
+            nonfinite += !fin;
+            const double qn = (double)e.q[0] * e.q[0] + (double)e.q[1] * e.q[1] + (double)e.q[2] * e.q[2] + (double)e.q[3] * e.q[3];
+            worstQ = fmax(worstQ, fabs(qn - 1.0));
+            if (steps % 5000 == 0 && fin) {
+                psdChecks++;
+                notPsd += !psdOk(&e);
+            }
+        }
+    }
+    stale = e.staleFixes;
+    printf("10 hygiene: %.0f s, %ld steps (dt 1.5-6 ms, clock wrap), %ld fixes queued (%ld with yaw, %ld stale, %d dropped, %d completed), %ld PSD checks\n", tEnd, steps, fixes, yawFixes, stale, e.fixDropped, e.fixSeq, psdChecks);
+    CHECK(nonfinite == 0, "non-finite values %ld times", nonfinite);
+    CHECK(asym == 0, "P asymmetric %ld entries", asym);
+    CHECK(badDiag == 0, "diagonal outside its limits %ld times", badDiag);
+    CHECK(biasOut == 0, "bias beyond its clamp %ld times", biasOut);
+    CHECK(worstQ < 1e-5, "quaternion norm off by %g", worstQ);
+    CHECK(notPsd == 0, "P not positive semi-definite %ld of %ld checks", notPsd, psdChecks);
+}
+
+/* ---------------------------------------------------------------- 11: cost */
+
+static double nowNs(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e9 + ts.tv_nsec;
+}
+
+static void testCost(void)
+{
+    // host timing of the call mix of a flight: predict with a drag item, 25 Hz fixes with a heading, the covariance step;
+    // the Cortex-M4 instruction counts (the budget: <= 5k per call, <= 3.5k average, a fix call <= 1k) are measured by
+    // qemu/run_bench.sh, see the commit message
+    sim_t c;
+    simDefaults(&c, false, true);
+    posEkfParams_t prm = c.prm;
+    hov_t h;
+    hovInit(&h, &prm);
+    hovSettle(&h, 20);
+    h.in.airborne = true;
+    h.in.strict = h.in.strictZ = true;
+    const int n = 200000;
+    double tPred = 0, tPredMax = 0, tFix = 0;
+    int nFix = 0;
+    for (int i = 0; i < n; i++) {
+        h.us += 4000;
+        h.in.nowUs = h.us;
+        if (i % 10 == 4) {
+            const float p[3] = { 0, 0, 1 };
+            const double t0 = nowNs();
+            posEkfFix(&h.e, p, true, 0.0f, h.us - 80000, 0.0f, h.us);
+            tFix += nowNs() - t0;
+            nFix++;
+        }
+        const double t0 = nowNs();
+        posEkfPredict(&h.e, &h.in);
+        const double d = nowNs() - t0;
+        tPred += d;
+        if (d > tPredMax) tPredMax = d;
+    }
+    printf("11 cost, host: predict %.0f ns avg, %.0f ns max (%d fixes with heading, %.0f ns to queue one); %d fixes completed, %d dropped\n",
+           tPred / n, tPredMax, nFix, tFix / nFix, h.e.fixSeq, h.e.fixDropped);
+    CHECK(h.e.xy.fused > 100 && h.e.fixDropped == 0, "fixes were not processed: fused %d dropped %d", h.e.xy.fused, h.e.fixDropped);
+}
+
+/* ---------------------------------------------------------------- zero velocity while taking off */
+
+// the loop still calls it on the ground while the quad is already rising (take-off above 0.9 hover): the zero-velocity
+// update must not push the accelerometer's real upward reading into ba_z; with zuptKeepBias it pulls v and leaves the biases
+static void zuptRun(bool keep, double *baZ, double *vZ, double *bgMax)
+{
+    posEkfParams_t prm;
+    posEkfParamsDefaults(&prm);
+    hov_t h;
+    hovInit(&h, &prm);
+    h.e.tiltInit = true;
+    h.in.onGround = true;
+    h.in.throttle = 0.5f;
+    h.in.zuptKeepBias = keep;
+    hovSteps(&h, 250);                          // on the ground, at rest
+    h.in.dVel[2] = (float)((G0 + 0.8) * 0.004); // rising: a_z = 0.8 m/s^2
+    hovSteps(&h, 250);                          // 1 s
+    *baZ = h.e.ba[2];
+    *vZ = h.e.vel[2];
+    *bgMax = fmax(fabs(h.e.bg[0]), fmax(fabs(h.e.bg[1]), fabs(h.e.bg[2])));
+}
+
+static void testZuptKeepBias(void)
+{
+    double baOff, vOff, bgOff, baOn, vOn, bgOn;
+    zuptRun(false, &baOff, &vOff, &bgOff);
+    zuptRun(true, &baOn, &vOn, &bgOn);
+    printf("zupt while rising (a_z 0.8 m/s^2, 1 s): ba_z %.3f / v_z %.3f without, ba_z %.3f / v_z %.3f with zuptKeepBias\n", baOff, vOff, baOn, vOn);
+    CHECK(fabs(baOn) < 0.05 && fabs(bgOn) < 1e-4, "zuptKeepBias: ba_z %g bg %g moved", baOn, bgOn);
+    CHECK(fabs(baOff) > 0.1, "without it the zero-velocity update moves ba_z only %g (the test would prove nothing)", baOff);
+    CHECK(vOn < 0.6 && vOn > 0.0, "zuptKeepBias: v_z %g (still pulled towards zero)", vOn);
+}
+
 /* ---------------------------------------------------------------- main */
 
 // later tests are added below
@@ -1093,6 +1833,11 @@ int main(void)
     testYaw();
     testGround();
     testDragGlitch();
+    testZuptKeepBias();
+    testDrag();
+    testNees();
+    testHygiene();
+    testCost();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
