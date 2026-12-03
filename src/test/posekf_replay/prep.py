@@ -222,7 +222,7 @@ def make_fixes(name: str, d: dict, lag_mode: str) -> dict:
 # ---- throttle and flags ------------------------------------------------------------------------------------------
 
 
-def throttle_flags(name: str, d: dict, fx: dict) -> dict:
+def throttle_flags(name: str, d: dict, fx: dict, order: str = "fc") -> dict:
     sdir = D.SESS / name
     tm = 0.5 * (d["t0"] + d["t1"])
     N = len(tm)
@@ -231,14 +231,15 @@ def throttle_flags(name: str, d: dict, fx: dict) -> dict:
     fp = jl(sdir / "fc_pos.jsonl")
     thr = np.full(N, np.nan)
     src = np.zeros(N, int)           # 0 none, 1 ctrl thr, 2 fc_pos thr, 3 pilot
+    m_ctrl, th_ctrl = np.zeros(N, bool), np.full(N, np.nan)
     if ctrl:
         tc = to_fc(np.array([c["t"] for c in ctrl]))
         th = np.array([np.nan if c["thr"] is None else c["thr"] for c in ctrl], float)
         pt = np.array([0.0 if c.get("pilot_thr") is None else c["pilot_thr"] for c in ctrl], float)
         idx = np.clip(np.searchsorted(tc, tm) - 1, 0, len(tc) - 1)
         fresh = (tm - tc[idx]) < 0.1
-        m = fresh & np.isfinite(th[idx])
-        thr[m], src[m] = th[idx][m], 1
+        m_ctrl = fresh & np.isfinite(th[idx])
+        th_ctrl = th[idx]
         thr_p = np.where(fresh, pt[idx], np.nan)
         state_c = np.array([c["state"] for c in ctrl], object)[idx]
     else:
@@ -252,10 +253,17 @@ def throttle_flags(name: str, d: dict, fx: dict) -> dict:
         thf = np.array([r["thr"] for r in fp], float)
         active = np.array([r["alt"] in ("GROUND", "TAKEOFF", "FLY", "LAND") for r in fp])
         tfi = np.interp(tm, tf, thf)
-        m = (src == 0) & np.isin(alt, ["GROUND", "TAKEOFF", "FLY", "LAND"]) & active[idx]
-        thr[m], src[m] = tfi[m], 2
+        m_fc = np.isin(alt, ["GROUND", "TAKEOFF", "FLY", "LAND"]) & active[idx]
+    else:
+        m_fc, tfi = np.zeros(N, bool), np.full(N, np.nan)
+    # the FC flies fc_pos's thr while the vertical channel is active (the Mac's ctrl thr is the same command, 50 Hz
+    # against 4 Hz); order "fc": fc_pos first, else ctrl; "ctrl": the other way
+    first, second = ((m_fc, tfi, 2), (m_ctrl, th_ctrl, 1)) if order == "fc" else ((m_ctrl, th_ctrl, 1), (m_fc, tfi, 2))
+    for mk, val, sid in (first, second):
+        m = (src == 0) & mk
+        thr[m], src[m] = val[m], sid
     m = (src == 0) & np.isfinite(thr_p)
-    thr[m], src[m] = thr_p[m], 3
+    thr[m], src[m] = thr_p[m], 3          # 3: the pilot's (ctrl pilot_thr)
     armed = d["armed"].astype(bool)
     thr_k = np.where(np.isfinite(thr), thr, 0.0)
     # fixes' height above the floor (the session's first armed second) for sessions without the FC's alt state

@@ -40,7 +40,7 @@ sys.modules["prep"] = prep
 spec.loader.exec_module(prep)
 
 TMP = prep.TMP
-DRIVER = HERE / "build" / "replay_main"
+DRIVER = Path(os.environ.get("POSEKF_REPLAY_DRIVER", HERE / "build" / "replay_main"))
 HS = (0.5, 1.0, 2.0, 4.0)
 BACK_S = 3.0
 REC = np.dtype([("type", "i4"), ("tag", "i4"), ("t", "f8"), ("f", "f4", 64)])
@@ -80,18 +80,19 @@ def start_indices(m: dict, H: float) -> np.ndarray:
 
 
 # ---- running -------------------------------------------------------------------------------------------------------
-def ensure_events(name: str, lag: str, reprep: bool) -> Path:
-    ev = TMP / "ev" / f"{name}.{lag}.ev"
+def ensure_events(name: str, lag: str, reprep: bool, order: str = "fc") -> Path:
+    key = lag if order == "fc" else f"{lag}-ctrl"
+    ev = TMP / "ev" / f"{name}.{key}.ev"
     if reprep or not ev.exists():
         d = prep.packets_and_labels(name)
         fx = prep.make_fixes(name, d, lag)
-        tf = prep.throttle_flags(name, d, fx)
+        tf = prep.throttle_flags(name, d, fx, order)
         allev, meta = prep.build_events(d, tf, fx)
         keep = meta.pop("fix_kept")
         ev.parent.mkdir(parents=True, exist_ok=True)
         allev.tofile(ev)
         np.savez_compressed(
-            ev.with_name(f"{name}.{lag}.meta.npz"), t0=d["t0"], t1=d["t1"], tm=0.5 * (d["t0"] + d["t1"]),
+            ev.with_name(f"{name}.{key}.meta.npz"), t0=d["t0"], t1=d["t1"], tm=0.5 * (d["t0"] + d["t1"]),
             t_mac=d["t_mac"], off=d["off"], armed=d["armed"], f=d["f"], w=d["w"], lab_p=d["lab_p"],
             lab_v_w=d["lab_v_w"], lab_R=d["lab_R"], lab_valid=d["lab_valid"], lab_board=d["lab_board"],
             hil=bool(d["hil"]), thr=tf["thr"], thr_src=tf["thr_src"], flags=tf["flags"], alt=tf["alt"],
@@ -102,8 +103,8 @@ def ensure_events(name: str, lag: str, reprep: bool) -> Path:
 
 
 def run_session(name: str, a, sets: list[str], outdir: Path) -> dict:
-    ev = ensure_events(name, a.clock_lag, a.reprep)
-    m = dict(np.load(ev.with_name(f"{name}.{a.clock_lag}.meta.npz"), allow_pickle=False))
+    ev = ensure_events(name, a.clock_lag, a.reprep, a.thr_src)
+    m = dict(np.load(ev.with_suffix(".meta.npz"), allow_pickle=False))
     cl = outdir / f"{name}.coast.txt"
     starts = {}
     if not a.no_coast:
@@ -342,13 +343,13 @@ def tables(R: dict, ests: list[str]) -> str:
             c = [f"{cm(rms(agg[k]))} / {cm(pct(agg[k], 50))} / {cm(pct(agg[k], 90))}" for k in agg]
             L.append(f"| {g} | {e} | " + " | ".join(c) + f" | {len(agg['p_xy'])} |")
     L.append("\n#### per session p xy / p z / v xy rms, p90 (cm)\n")
-    L.append("| session | est | p xy rms/p90 | p z rms/p90 | v xy rms/p90 | n | wall s |\n|---|---|---|---|---|---|---|")
+    L.append("| session | est | p xy rms/p90 | p z rms/p90 | v xy rms/p90 | n | wall s | throttle source (fc_pos/ctrl/pilot/none %) |\n|---|---|---|---|---|---|---|---|")
     for s in R["_sessions"]:
         for e in ests:
             t = R[s]["truth"][e]
             L.append(f"| {s} | {e} | {cm(t['p_xy']['rms'])}/{cm(t['p_xy']['p90'])} | {cm(t['p_z']['rms'])}/"
                      f"{cm(t['p_z']['p90'])} | {cm(t['v_xy']['rms'])}/{cm(t['v_xy']['p90'])} | {t['p_xy']['n']} | "
-                     f"{R[s]['wall']:.2f} |")
+                     f"{R[s]['wall']:.2f} | " + "/".join(f"{100 * R[s]['thr_src'][k]:.0f}" for k in ("fc_pos", "ctrl", "pilot", "none")) + " |")
     fs = [s for s in R["_sessions"] if R[s].get("fidelity")]
     if fs:
         L.append("\n### KF replay against the estimate the FC logged (fc_pos.jsonl, 4 Hz; median / p90, x y z)\n")
@@ -404,6 +405,8 @@ def main() -> None:
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VAL")
     ap.add_argument("--preset", default="", help="drag")
     ap.add_argument("--clock-lag", default="corrected", help="corrected | logged | seconds (see prep.py)")
+    ap.add_argument("--thr-src", default="fc", choices=["fc", "ctrl"],
+                    help="throttle source order: fc_pos thr, else ctrl thr (default) / ctrl first")
     ap.add_argument("--no-coast", action="store_true")
     ap.add_argument("--events", action="store_true", help="(c): the bad-fix events (030646, 201850 landings) with PNGs")
     ap.add_argument("--reprep", action="store_true")
@@ -436,7 +439,7 @@ def main() -> None:
         pass
     # prep in this process (whoop imports, caches); the driver runs in threads
     for n in names:
-        ensure_events(n, a.clock_lag, a.reprep)
+        ensure_events(n, a.clock_lag, a.reprep, a.thr_src)
     a.est = ",".join(ests)
     with ThreadPoolExecutor(a.jobs) as ex:
         results = list(ex.map(lambda n: run_session(n, a, sets, outdir), names))
@@ -446,6 +449,8 @@ def main() -> None:
                 "fidelity": score_fidelity(res) if "kf" in ests else None,
                 "dropout": score_dropout(res, ests) if not a.no_coast else {}}
         R[n]["n_steps"] = int((res["rec"]["type"] == 1).sum())
+        bc = np.bincount(res["meta"]["thr_src"], minlength=4) / max(1, len(res["meta"]["thr_src"]))
+        R[n]["thr_src"] = {"none": float(bc[0]), "ctrl": float(bc[1]), "fc_pos": float(bc[2]), "pilot": float(bc[3])}
         print(f"  {n}: {res['wall']:.1f} s driver, {R[n]['n_steps']} steps", flush=True)
     held_hil = set(G["hil_held"])
     R["_groups"] = {"all run": names}

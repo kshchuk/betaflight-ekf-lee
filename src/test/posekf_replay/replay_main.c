@@ -11,7 +11,7 @@
  * Keys: kfz.NAME (altLoopParams_t of the height KF), kfxy.NAME (altLoopParams_t of x, y after posLoopCoreInit),
  * kf.NAME (both), kfpos.NAME (posLoopParams_t, before posLoopCoreInit), ekf.NAME or bare NAME (posEkfParams_t),
  * drv.sub (micro-steps per IMU step, default 4), drv.ekfAir (1: the EKF's airborne = physically in the air, 0: the
- * FC's FLY/LAND), drv.ekfThr (1: the EKF gets the lagged throttle, 0: the raw one). Array values: a,b,c.
+ * FC's FLY/LAND), drv.ekfThr (1: the EKF gets the throttle lagged by drv.thrTau, default 0.04 s; 0: the raw one). Array values: a,b,c.
  * Events: see ev_t; records: see rec_t and replay.py (it lists the field indices).
  */
 
@@ -97,6 +97,7 @@ static int nkv;
 static int drvSub = 4;
 static int drvEkfAir = 1;
 static int drvEkfThr = 1;
+static float drvThrTau = 0.04f;
 
 /* --------------------------------------------------------------- Mahony */
 // Betaflight 4.5 src/main/flight/imu.c: imuMahonyAHRSupdate with imu_dcm_kp 2500 (0.25), imu_dcm_ki 0, no mag/GPS,
@@ -201,7 +202,7 @@ typedef struct {
     posLoopCore_t kf;               // x, y (est[0], est[1]) and the yaw offset
     altLoopParams_t zP;
     altLoopEst_t z;                 // height
-    float thrLag;
+    float thrLag, thrLagE;
     float airTime;
     bool kfOn;
     uint8_t settleE;
@@ -277,6 +278,7 @@ static void simMicro(sim_t *s, const ev_t *e, double tEnd, float dt, const float
     const float thr = isfinite(e->thr) ? e->thr : 0.0f;
     // the motors' thrust: the first-order lag the vertical channel's accelerometer offset uses
     s->thrLag += (thr - s->thrLag) * dt / (s->zP.motorTau + dt);
+    s->thrLagE += (thr - s->thrLagE) * dt / (drvThrTau + dt);
     s->airTime = air ? s->airTime + dt : 0.0f;
     const bool zStrict = air && s->airTime > 1.0f;
     float f[3] = { dv[0] / dt, dv[1] / dt, dv[2] / dt };
@@ -310,9 +312,10 @@ static void simMicro(sim_t *s, const ev_t *e, double tEnd, float dt, const float
             in.dTheta[i] = dth[i];
             in.dVel[i] = dv[i];
         }
-        in.throttle = drvEkfThr ? s->thrLag : thr;
+        in.throttle = drvEkfThr ? s->thrLagE : thr;
         in.onGround = floorF;
         in.airborne = drvEkfAir ? (air || phys) : air;
+        in.strictZ = zStrict;
         in.strict = zStrict && s->settleE >= 4;
         posEkfPredict(&s->ekf, &in);
     }
@@ -413,11 +416,14 @@ static int simState(const sim_t *s, float *o)
         o[47] = sqrtf(s->ekf.P[0][0]); o[48] = sqrtf(s->ekf.P[2][2]);
         o[49] = sqrtf(s->ekf.P[3][3]); o[50] = sqrtf(s->ekf.P[5][5]);
         o[51] = s->settleE;
+        o[56] = s->ekf.dragInnov[0]; o[57] = s->ekf.dragInnov[1]; o[58] = s->ekf.dragFused; o[59] = s->ekf.dragRejected;
+        o[60] = s->ekf.yawRejected; o[61] = sqrtf(s->ekf.P[8][8]); o[62] = sqrtf(s->ekf.P[6][6]); o[63] = s->ekf.dragNis;
     }
 #endif
     o[52] = s->thrLag;
     o[53] = s->airTime;
-    return 56;
+    o[55] = s->thrLagE;
+    return 64;
 }
 
 /* ----------------------------------------------------------------- main */
@@ -481,6 +487,8 @@ int main(int argc, char **argv)
                 drvEkfAir = atoi(eq + 1);
             } else if (!strcmp(kvs[nkv].key, "drv.ekfThr")) {
                 drvEkfThr = atoi(eq + 1);
+            } else if (!strcmp(kvs[nkv].key, "drv.thrTau")) {
+                drvThrTau = (float)atof(eq + 1);
             }
             nkv++;
         } else {
@@ -540,7 +548,7 @@ int main(int argc, char **argv)
             if (e->flags & F_PKEND) {
                 const int k = simState(s, o);
                 o[54] = (float)(e->flags & 15);
-                emit(R_STEP, (int)pk, e->t, o, k > 55 ? k : 56);
+                emit(R_STEP, (int)pk, e->t, o, k);
                 while (ic < nc && cPk[ic] == pk) {
                     coast(s, evs, n, i + 1, (int)cTag[ic]);
                     ic++;
