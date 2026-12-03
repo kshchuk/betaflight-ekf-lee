@@ -172,6 +172,14 @@ static void quatToMat(const float q[4], mat3 R)
     memcpy(R, t, sizeof(t));
 }
 
+// -ffast-math builds may not assume finite numbers, so test the exponent bits
+__attribute__((unused)) static bool finiteF(float x)
+{
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    return ((u >> 23) & 0xffu) != 0xffu;
+}
+
 static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
 static double yawOf(const mat3 R) { return atan2(R[1][0], R[0][0]); }
 static double norm3(const double *v) { return sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
@@ -875,6 +883,36 @@ static void testPolicy(void)
     const uint8_t mst = posEkfFix(&h.e, pz, false, 0, h.us - 2000000, 0, h.us);
     const uint8_t mfu = posEkfFix(&h.e, pz, false, 0, h.us + 30000, 0, h.us);
     CHECK(mst == 0 && mfu == 0 && h.e.staleFixes == 2, "stale fixes mask %d %d count %d", mst, mfu, h.e.staleFixes);
+
+    // a masked-out channel keeps its counters and its last receive time
+    hovInit(&h, &prm);
+    hovSettle(&h, 10);
+    hovSteps(&h, 10);
+    const uint16_t xyFused = h.e.xy.fused;
+    const uint32_t xyRx = h.e.xy.lastRxUs, zRx = h.e.z.lastRxUs;
+    const uint8_t mz = posEkfFixMask(&h.e, pz, POS_EKF_FIX_Z, false, 0, h.us, 0, h.us);
+    CHECK(mz == POS_EKF_FIX_Z && h.e.xy.fused == xyFused && h.e.xy.lastRxUs == xyRx && h.e.z.lastRxUs != zRx && h.e.lastFixFlags == mz,
+          "masked fix: mask %d xy fused %d (was %d) xy rx %u z rx %u", mz, h.e.xy.fused, xyFused, h.e.xy.lastRxUs, h.e.z.lastRxUs);
+
+    // dragScale 2 with rpm == dragRpmRef is dragScale 0; rpm 0 falls back to 1 (f_z / g)
+    {
+        posEkfParams_t p0 = prm, p2 = prm, p1 = prm;
+        p2.dragScale = 2; p1.dragScale = 1;
+        hov_t a, b, c1, c2;
+        hovInit(&a, &p0); hovInit(&b, &p2); hovInit(&c1, &p1); hovInit(&c2, &p2);
+        hov_t *all[4] = { &a, &b, &c1, &c2 };
+        for (int i = 0; i < 4; i++) {
+            all[i]->in.airborne = true;
+            all[i]->e.vel[0] = 0.6f;
+            all[i]->e.vel[1] = -0.4f;
+            all[i]->in.rpm = i == 1 ? p2.dragRpmRef : 0.0f;
+            all[i]->in.dVel[2] *= 0.9f;                       // f_z / g = 0.9
+            all[i]->in.dVel[0] = -0.4f * 0.004f;
+            hovSteps(all[i], 100);
+        }
+        CHECK(a.e.vel[0] == b.e.vel[0] && a.e.ba[0] == b.e.ba[0] && a.e.dragFused == b.e.dragFused, "dragScale 2 at the reference rpm differs from 0: %g %g", a.e.vel[0], b.e.vel[0]);
+        CHECK(c1.e.vel[0] == c2.e.vel[0] && c1.e.ba[1] == c2.e.ba[1] && a.e.ba[0] != c1.e.ba[0], "dragScale 2 without rpm differs from 1: %g %g", c1.e.vel[0], c2.e.vel[0]);
+    }
 }
 
 /* ---------------------------------------------------------------- 8: heading fixes */
@@ -1080,6 +1118,524 @@ static void testDragGlitch(void)
           "drag glitch without the limits moved the vertical channel: dv_z %g dz %g ba_z %g", wide[0] - off[0], wide[1] - off[1], wide[3]);
 }
 
+/* ---------------------------------------------------------------- 6, 7: drag observability and NEES */
+
+typedef struct {
+    bool fast;                  // trajectory: slow (<= 0.3 m/s) or faster (~0.8 m/s)
+    double k;                   // the drag law of the simulated quad, f_b,xy = -k v_b,xy
+    bool prior;                 // initial errors and biases drawn from the filter's priors (NEES), else the fixed ones
+    double ba[3], bg[3];        // the biases when not drawn
+    double tiltDeg;             // initial tilt error when not drawn (about the world x axis)
+    double accNoise, gyroNoise, accBiasNoise, gyroBiasNoise;   // the truth's noise densities
+    double fixSigma;
+    uint64_t seed;
+    double tFix, tEnd;
+    posEkfParams_t prm;
+} sim_t;
+
+typedef struct {
+    double errP, errV;                  // at tEnd
+    double tiltFix, baErrFix;           // at tFix: tilt error (deg), |ba_xy error|
+    double tiltStart;
+    double nees[12];
+    int nNees;
+    int fixes, refused;
+} simOut_t;
+
+static void simPose(const sim_t *c, double t, double k, tpose_t *o)
+{
+    const double A = c->fast ? 0.6 : 0.5, wx = c->fast ? 1.0 : 0.45, wy = c->fast ? 0.8 : 0.35;
+    o->p[0] = A * sin(wx * t + 0.3); o->p[1] = A * sin(wy * t + 1.1); o->p[2] = 1.0 + 0.1 * sin(0.6 * t + 0.4);
+    o->v[0] = A * wx * cos(wx * t + 0.3); o->v[1] = A * wy * cos(wy * t + 1.1); o->v[2] = 0.06 * cos(0.6 * t + 0.4);
+    o->a[0] = -A * wx * wx * sin(wx * t + 0.3); o->a[1] = -A * wy * wy * sin(wy * t + 1.1); o->a[2] = -0.036 * sin(0.6 * t + 0.4);
+    const double s[3] = { o->a[0], o->a[1], o->a[2] + G0 };
+    double b3[3], n = norm3(s);
+    for (int i = 0; i < 3; i++) {
+        b3[i] = s[i] / n;
+    }
+    for (int it = 0; it < 6; it++) {
+        const double vb = o->v[0] * b3[0] + o->v[1] * b3[1] + o->v[2] * b3[2];
+        double F[3];
+        for (int i = 0; i < 3; i++) {
+            F[i] = s[i] + k * (o->v[i] - vb * b3[i]);
+        }
+        n = norm3(F);
+        for (int i = 0; i < 3; i++) {
+            b3[i] = F[i] / n;
+        }
+    }
+    const double psi = 0.4 * sin(0.25 * t + 0.5);
+    const double h[3] = { cos(psi), sin(psi), 0 };
+    const double hb = h[0] * b3[0] + h[1] * b3[1] + h[2] * b3[2];
+    double b1[3], b2[3];
+    for (int i = 0; i < 3; i++) {
+        b1[i] = h[i] - hb * b3[i];
+    }
+    n = norm3(b1);
+    for (int i = 0; i < 3; i++) {
+        b1[i] /= n;
+    }
+    b2[0] = b3[1] * b1[2] - b3[2] * b1[1];
+    b2[1] = b3[2] * b1[0] - b3[0] * b1[2];
+    b2[2] = b3[0] * b1[1] - b3[1] * b1[0];
+    for (int i = 0; i < 3; i++) {
+        o->R[i][0] = b1[i]; o->R[i][1] = b2[i]; o->R[i][2] = b3[i];
+    }
+}
+
+// x' P^-1 x by Cholesky (n <= 9)
+static double quadForm(const float P[15][15], const double *x, int n)
+{
+    double L[9][9] = { { 0 } }, y[9];
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j <= i; j++) {
+            double sum = P[i][j];
+            for (int k = 0; k < j; k++) {
+                sum -= L[i][k] * L[j][k];
+            }
+            if (i == j) {
+                if (sum <= 0) return -1.0;
+                L[i][i] = sqrt(sum);
+            } else {
+                L[i][j] = sum / L[j][j];
+            }
+        }
+    }
+    double q = 0;
+    for (int i = 0; i < n; i++) {
+        double sum = x[i];
+        for (int k = 0; k < i; k++) {
+            sum -= L[i][k] * y[k];
+        }
+        y[i] = sum / L[i][i];
+        q += y[i] * y[i];
+    }
+    return q;
+}
+
+static void simulate(const sim_t *c, simOut_t *out)
+{
+    rng_t rg = rngSeed(c->seed);
+    const posEkfParams_t *prm = &c->prm;
+    memset(out, 0, sizeof(*out));
+    const double dt = 0.004;
+    const int nEnd = (int)lround(c->tEnd / dt), nFix = (int)lround(c->tFix / dt);
+    tpose_t a;
+    simPose(c, 0, c->k, &a);
+    double ba[3], bg[3], dth0[3], ev[3], ep[3];
+    if (c->prior) {
+        for (int i = 0; i < 3; i++) {
+            ba[i] = nrand(&rg) * prm->initSigmaBa;
+            bg[i] = nrand(&rg) * prm->initSigmaBg;
+            dth0[i] = nrand(&rg) * (i < 2 ? prm->initSigmaTilt : prm->initSigmaYaw);
+            ev[i] = nrand(&rg) * prm->initSigmaV;
+            ep[i] = nrand(&rg) * prm->initSigmaP;
+        }
+    } else {
+        const double ev0[3] = { 0.05, -0.04, 0.02 };
+        for (int i = 0; i < 3; i++) {
+            ba[i] = c->ba[i]; bg[i] = c->bg[i]; ev[i] = ev0[i]; ep[i] = 0.05;
+            dth0[i] = 0;
+        }
+        dth0[0] = c->tiltDeg * DEG;
+    }
+    posEkf_t e;
+    posEkfInit(&e, prm);
+    mat3 E, Re;
+    double neg[3] = { -dth0[0], -dth0[1], -dth0[2] };
+    expm(neg, E);
+    mmul(E, a.R, Re);
+    float q0[4];
+    matToQuat(Re, q0);
+    posEkfSetQuat(&e, q0);
+    for (int i = 0; i < 3; i++) {
+        e.pos[i] = (float)(a.p[i] + ep[i]);
+        e.vel[i] = (float)(a.v[i] + ev[i]);
+    }
+    out->tiltStart = tiltErrDeg(a.R, e.q);
+    posEkfInput_t in = makeIn(dt, 0);
+    in.airborne = true;
+    const int neesAt[6] = { 1000, 1500, 2000, 2500, 3000, 3500 };       // 4 .. 14 s
+    for (int k = 0; k < nEnd; k++) {
+        tpose_t b, m;
+        simPose(c, (k + 1) * dt, c->k, &b);
+        simPose(c, (k + 0.5) * dt, c->k, &m);
+        mat3 aT, D;
+        mtr(a.R, aT);
+        mmul(aT, b.R, D);
+        double dth[3], f[3];
+        logm(D, dth);
+        const double w[3] = { m.a[0], m.a[1], m.a[2] + G0 };
+        mat3 mT;
+        mtr(m.R, mT);
+        mvec(mT, w, f);
+        for (int i = 0; i < 3; i++) {
+            ba[i] += c->accBiasNoise * sqrt(dt) * nrand(&rg);
+            bg[i] += c->gyroBiasNoise * sqrt(dt) * nrand(&rg);
+            in.dVel[i] = (float)((f[i] + ba[i]) * dt + c->accNoise * sqrt(dt) * nrand(&rg));
+            in.dTheta[i] = (float)(dth[i] + bg[i] * dt + c->gyroNoise * sqrt(dt) * nrand(&rg));
+        }
+        in.nowUs = (uint32_t)((k + 1) * 4000);
+        posEkfPredict(&e, &in);
+        if ((k + 1) % 10 == 0 && k + 1 <= nFix && in.nowUs > 100000) {
+            tpose_t cp;
+            simPose(c, (k + 1) * dt - 0.08, c->k, &cp);
+            const float z[3] = { (float)(cp.p[0] + c->fixSigma * nrand(&rg)), (float)(cp.p[1] + c->fixSigma * nrand(&rg)),
+                                 (float)(cp.p[2] + c->fixSigma * nrand(&rg)) };
+            const uint8_t mk = posEkfFix(&e, z, false, 0, in.nowUs - 80000, 0.0f, in.nowUs);
+            out->fixes++;
+            out->refused += (mk & 3) != 3;
+        }
+        a = b;
+        if (k + 1 == nFix) {
+            out->tiltFix = tiltErrDeg(b.R, e.q);
+            out->baErrFix = hypot(e.ba[0] - ba[0], e.ba[1] - ba[1]);
+        }
+        for (int j = 0; j < 6; j++) {
+            if (k + 1 == neesAt[j] && out->nNees < 12) {
+                double x[9], th[3];
+                attErr(b.R, e.q, th);
+                for (int i = 0; i < 3; i++) {
+                    x[i] = b.p[i] - e.pos[i];
+                    x[3 + i] = b.v[i] - e.vel[i];
+                    x[6 + i] = th[i];
+                }
+                out->nees[out->nNees++] = quadForm(e.P, x, 9);
+            }
+        }
+        if (k + 1 == nEnd) {
+            double dp[3], dv[3];
+            for (int i = 0; i < 3; i++) {
+                dp[i] = b.p[i] - e.pos[i];
+                dv[i] = b.v[i] - e.vel[i];
+            }
+            out->errP = norm3(dp);
+            out->errV = norm3(dv);
+        }
+    }
+}
+
+static void simDefaults(sim_t *c, bool fast, bool dragOn)
+{
+    memset(c, 0, sizeof(*c));
+    c->fast = fast;
+    c->k = 0.75;
+    posEkfParamsDefaults(&c->prm);
+    c->prm.dragK[0] = c->prm.dragK[1] = 0.75f;
+    c->prm.dragOff[0] = c->prm.dragOff[1] = 0.0f;
+    c->prm.dragSigma = 0.4f;
+    c->prm.dragOn = dragOn;
+    c->ba[0] = c->ba[1] = 0.08;
+    c->bg[0] = 0.003; c->bg[1] = -0.002; c->bg[2] = 0.002;
+    c->tiltDeg = 1.0;
+    c->accNoise = c->prm.accNoise; c->gyroNoise = c->prm.gyroNoise;
+    c->accBiasNoise = c->prm.accBiasNoise; c->gyroBiasNoise = c->prm.gyroBiasNoise;
+    c->fixSigma = 0.015;
+    c->tFix = 15.0; c->tEnd = 19.0;
+}
+
+static void testDrag(void)
+{
+    const int nRuns = 12;
+    double rmsP[2][2], rmsV[2][2], tilt[2][2], baErr[2][2], tilt0 = 0;
+    for (int fast = 0; fast < 2; fast++) {
+        for (int on = 0; on < 2; on++) {
+            double sp = 0, sv = 0, st = 0, sb = 0;
+            for (int r = 0; r < nRuns; r++) {
+                sim_t c;
+                simDefaults(&c, fast, on);
+                c.seed = 100 + r;
+                simOut_t o;
+                simulate(&c, &o);
+                sp += o.errP * o.errP; sv += o.errV * o.errV; st += o.tiltFix * o.tiltFix; sb += o.baErrFix * o.baErrFix;
+                tilt0 = o.tiltStart;
+            }
+            rmsP[fast][on] = sqrt(sp / nRuns); rmsV[fast][on] = sqrt(sv / nRuns);
+            tilt[fast][on] = sqrt(st / nRuns); baErr[fast][on] = sqrt(sb / nRuns);
+        }
+    }
+    printf("6 drag (k 0.75, dragSigma 0.4, ba 0.08, tilt %.1f deg, fixes 25 Hz 1.5 cm 80 ms to 15 s, then 4 s blind; rms of %d runs):\n", tilt0, nRuns);
+    for (int fast = 0; fast < 2; fast++) {
+        for (int on = 1; on >= 0; on--) {
+            printf("   %s trajectory, drag %s: blind end |p| err %.3f m |v| err %.3f m/s | at 15 s: tilt %.2f deg, |ba_xy| err %.3f\n",
+                   fast ? "fast" : "slow", on ? "ON " : "off", rmsP[fast][on], rmsV[fast][on], tilt[fast][on], baErr[fast][on]);
+        }
+    }
+    for (int fast = 0; fast < 2; fast++) {
+        CHECK(rmsP[fast][1] < 0.6 * rmsP[fast][0] && rmsV[fast][1] < 0.6 * rmsV[fast][0],
+              "drag not clearly better (%s): p %g vs %g, v %g vs %g", fast ? "fast" : "slow", rmsP[fast][1], rmsP[fast][0], rmsV[fast][1], rmsV[fast][0]);
+        // the tilt error shrinks with the fixes (and without drag the bias is not observable: it drifts away)
+        CHECK(tilt[fast][1] < 0.9 * tilt0 && tilt[fast][1] < tilt[fast][0], "tilt does not converge (%s): %g deg (start %g, no drag %g)", fast ? "fast" : "slow", tilt[fast][1], tilt0, tilt[fast][0]);
+        CHECK(baErr[fast][1] < 0.5 * baErr[fast][0] && baErr[fast][1] < 0.09, "bias does not converge (%s): %g (no drag %g)", fast ? "fast" : "slow", baErr[fast][1], baErr[fast][0]);
+    }
+}
+
+static double neesRun(float delayNoise, bool fast, double perTime[6], int *badOut)
+{
+    const int nRuns = 30;
+    double sum = 0, sumP = 0;
+    int n = 0, bad = 0;
+    for (int j = 0; j < 6; j++) {
+        perTime[j] = 0;
+    }
+    for (int r = 0; r < nRuns; r++) {
+        sim_t c;
+        simDefaults(&c, fast, true);
+        c.prm.fixDelayNoise = delayNoise;
+        c.prior = true;
+        c.prm.initSigmaYaw = 0.1f;                   // the heading is known to a few degrees (a yaw fix at start)
+        c.seed = 500 + r;
+        simOut_t o;
+        simulate(&c, &o);
+        for (int j = 0; j < o.nNees; j++) {
+            if (!(o.nees[j] >= 0.0)) {
+                bad++;
+                continue;
+            }
+            sum += o.nees[j];
+            perTime[j] += o.nees[j];
+            n++;
+        }
+        (void)sumP;
+    }
+    for (int j = 0; j < 6; j++) {
+        perTime[j] /= nRuns;
+    }
+    *badOut = bad;
+    return sum / n;
+}
+
+static void testNees(void)
+{
+    double pt[6], ptNo[6], ptFast[6];
+    int bad, badNo, badFast;
+    const double mean = neesRun(1.0f, false, pt, &bad);
+    const double meanNo = neesRun(0.0f, false, ptNo, &badNo);
+    const double meanFast = neesRun(1.0f, true, ptFast, &badFast);
+    printf("7 NEES [p v th] (9 dof), 30 runs x 6 times (4,6,..,14 s), consistent = 9:\n");
+    printf("   slow trajectory, delay noise term on : mean %.2f  per time", mean);
+    for (int j = 0; j < 6; j++) printf(" %.1f", pt[j]);
+    printf("\n   slow trajectory, delay noise term off: mean %.2f  per time", meanNo);
+    for (int j = 0; j < 6; j++) printf(" %.1f", ptNo[j]);
+    printf("\n   fast trajectory, delay noise term on : mean %.2f  per time", meanFast);
+    for (int j = 0; j < 6; j++) printf(" %.1f", ptFast[j]);
+    printf("\n");
+    CHECK(bad == 0 && badNo == 0 && badFast == 0, "NEES: non-positive-definite covariances %d %d %d", bad, badNo, badFast);
+    CHECK(mean > 5.0 && mean < 15.0, "NEES %g is grossly over/under-confident (consistent: 9)", mean);
+    CHECK(meanFast > 5.0 && meanFast < 15.0, "NEES (fast) %g is grossly over/under-confident (consistent: 9)", meanFast);
+}
+
+/* ---------------------------------------------------------------- 10: hygiene */
+
+// the correlation matrix of P plus a little must factor: P is positive semi-definite up to rounding
+static bool psdOk(const posEkf_t *e)
+{
+    double C[15][15], L[15][15] = { { 0 } };
+    for (int i = 0; i < 15; i++) {
+        for (int j = 0; j < 15; j++) {
+            C[i][j] = e->P[i][j] / sqrt((double)e->P[i][i] * e->P[j][j]) + (i == j ? 1e-3 : 0.0);
+        }
+    }
+    for (int i = 0; i < 15; i++) {
+        for (int j = 0; j <= i; j++) {
+            double sum = C[i][j];
+            for (int k = 0; k < j; k++) {
+                sum -= L[i][k] * L[j][k];
+            }
+            if (i == j) {
+                if (sum <= 0) return false;
+                L[i][i] = sqrt(sum);
+            } else {
+                L[i][j] = sum / L[j][j];
+            }
+        }
+    }
+    return true;
+}
+
+static void testHygiene(void)
+{
+    sim_t c;
+    simDefaults(&c, false, true);
+    posEkfParams_t prm = c.prm;
+    posEkf_t e;
+    posEkfInit(&e, &prm);
+    rng_t rg = rngSeed(777);
+    const double lo[5] = { 1e-6, 1e-6, 1e-7, 1e-6, 1e-9 };
+    const double hi[5] = { 100.0, 4.0, 10.0, (double)prm.accBiasMax * prm.accBiasMax, (double)prm.gyroBiasMax * prm.gyroBiasMax };
+    uint32_t us = 0xFFFFFFFFu - 100u * 1000000u;        // the clock wraps after 100 s
+    double t = 0;
+    tpose_t a;
+    simPose(&c, 0, c.k, &a);
+    posEkfInput_t in = makeIn(0.004, 0);
+    in.airborne = true;
+    long steps = 0, asym = 0, badDiag = 0, nonfinite = 0, biasOut = 0, notPsd = 0, psdChecks = 0, stale = 0, fixes = 0, yawFixes = 0;
+    double nextFix = 0.05, nextToggle = 20.0;
+    double worstQ = 0;
+    const double tEnd = 600.0;
+    while (t < tEnd) {
+        const double dt = 0.0015 + 0.0045 * urand(&rg);
+        tpose_t b, m;
+        simPose(&c, t + dt, c.k, &b);
+        simPose(&c, t + 0.5 * dt, c.k, &m);
+        mat3 aT, D, mT;
+        mtr(a.R, aT);
+        mmul(aT, b.R, D);
+        double dth[3], f[3];
+        logm(D, dth);
+        const double w[3] = { m.a[0], m.a[1], m.a[2] + G0 };
+        mtr(m.R, mT);
+        mvec(mT, w, f);
+        for (int i = 0; i < 3; i++) {
+            in.dVel[i] = (float)((f[i] + 0.05) * dt + 0.1 * sqrt(dt) * nrand(&rg));
+            in.dTheta[i] = (float)(dth[i] + 0.003 * dt + 0.002 * sqrt(dt) * nrand(&rg));
+        }
+        if (urand(&rg) < 2e-4) {            // a spike
+            in.dVel[(int)(urand(&rg) * 3)] += (float)(50.0 * dt * nrand(&rg));
+            in.dTheta[(int)(urand(&rg) * 3)] += (float)(20.0 * dt * nrand(&rg));
+        }
+        in.dt = (float)dt;
+        us += (uint32_t)lround(dt * 1e6);
+        in.nowUs = us;
+        in.throttle = (float)(0.5 + 0.5 * sin(0.7 * t));
+        in.rpm = in.throttle * 30000.0f;
+        if (t > nextToggle) {
+            nextToggle += 5.0 + 20.0 * urand(&rg);
+            const int mode = (int)(urand(&rg) * 4);
+            in.onGround = mode == 0; in.airborne = mode != 0;
+            in.strict = (mode & 1) != 0; in.strictZ = (mode & 2) != 0;
+            if (mode == 0) in.throttle = 0.0f;
+        }
+        if (in.onGround) in.throttle = 0.0f;
+        posEkfPredict(&e, &in);
+        a = b;
+        t += dt;
+        steps++;
+        if (t >= nextFix) {
+            nextFix += 0.02 + 0.08 * urand(&rg);
+            const double delay = 0.3 * urand(&rg) * (urand(&rg) < 0.98 ? 1.0 : 3.0);
+            tpose_t cp;
+            simPose(&c, fmax(0.0, t - delay), c.k, &cp);
+            float z[3];
+            const bool outlier = urand(&rg) < 0.05;
+            for (int i = 0; i < 3; i++) {
+                z[i] = (float)(cp.p[i] + 0.015 * nrand(&rg) + (outlier ? (0.3 + 1.7 * urand(&rg)) * (urand(&rg) < 0.5 ? -1 : 1) : 0.0));
+            }
+            const bool yawFix = urand(&rg) < 0.2;
+            const double yawMeas = yawOf(cp.R) + 0.03 * nrand(&rg) + (urand(&rg) < 0.05 ? 0.7 : 0.0);
+            const uint8_t chan = (uint8_t)(1 + (int)(urand(&rg) * 3));
+            const uint32_t cap = us - (uint32_t)lround(delay * 1e6);
+            const uint16_t staleBefore = e.staleFixes;
+            posEkfFixMask(&e, z, chan > 3 ? 3 : chan, yawFix, (float)wrap(yawMeas), cap, urand(&rg) < 0.2 ? 0.0f : 0.02f, us);
+            stale += e.staleFixes != staleBefore;
+            fixes++;
+            yawFixes += yawFix;
+        }
+        if (steps % 500 == 0) {
+            bool fin = true;
+            for (int i = 0; i < 3; i++) {
+                fin = fin && finiteF(e.pos[i]) && finiteF(e.vel[i]) && finiteF(e.ba[i]) && finiteF(e.bg[i]);
+                biasOut += fabsf(e.ba[i]) > prm.accBiasMax || fabsf(e.bg[i]) > prm.gyroBiasMax;
+            }
+            for (int i = 0; i < 15; i++) {
+                for (int j = 0; j < 15; j++) {
+                    fin = fin && finiteF(e.P[i][j]);
+                    asym += e.P[i][j] != e.P[j][i];
+                }
+                const double d = e.P[i][i];
+                badDiag += !(d >= lo[i / 3] * 0.999) || d > hi[i / 3] * 1.001;
+            }
+            nonfinite += !fin;
+            const double qn = (double)e.q[0] * e.q[0] + (double)e.q[1] * e.q[1] + (double)e.q[2] * e.q[2] + (double)e.q[3] * e.q[3];
+            worstQ = fmax(worstQ, fabs(qn - 1.0));
+            if (steps % 5000 == 0 && fin) {
+                psdChecks++;
+                notPsd += !psdOk(&e);
+            }
+        }
+    }
+    printf("10 hygiene: %.0f s, %ld steps (dt 1.5-6 ms, clock wrap), %ld fixes (%ld with yaw, %ld stale), %ld PSD checks\n", tEnd, steps, fixes, yawFixes, stale, psdChecks);
+    CHECK(nonfinite == 0, "non-finite values %ld times", nonfinite);
+    CHECK(asym == 0, "P asymmetric %ld entries", asym);
+    CHECK(badDiag == 0, "diagonal outside its limits %ld times", badDiag);
+    CHECK(biasOut == 0, "bias beyond its clamp %ld times", biasOut);
+    CHECK(worstQ < 1e-5, "quaternion norm off by %g", worstQ);
+    CHECK(notPsd == 0, "P not positive semi-definite %ld of %ld checks", notPsd, psdChecks);
+}
+
+/* ---------------------------------------------------------------- 11: cost */
+
+static double nowNs(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e9 + ts.tv_nsec;
+}
+
+static void testCost(void)
+{
+    // float operations (a multiply or an add each, divides and square roots as ~10) counted from the code, see the top of
+    // pos_ekf_core.c: they are the same for the two builds
+    const double opsPredict = 1830.0;           // propagation, covariance, hygiene, ring, amortised history flush
+    const double opsScalar = 1000.0;            // one scalar Joseph update, sparse H, nnz <= 8
+    const double opsFix = 4300.0;               // position fix: 3 H rows, gates, 3 scalar updates, injection
+    const double opsFixYaw = opsFix + 1050.0;   // + a heading update
+    const double cyc = 1.5, mhz = 170.0;
+    const double opsAir = opsPredict + 2.0 * opsScalar / 5.0 + 60.0;       // + the drag updates every 5 steps (avg)
+    const double opsAirPeak = opsPredict + 2.0 * opsScalar + 300.0;
+    const double opsGround = opsPredict + 8.0 * opsScalar / 5.0;           // zupt 3, gyro 3, level 2 per 5 steps
+    const double opsGround10 = opsPredict + 8.0 * opsScalar / 10.0;
+
+    sim_t c;
+    simDefaults(&c, false, true);
+    posEkfParams_t prm = c.prm;
+    hov_t h;
+    hovInit(&h, &prm);
+    hovSettle(&h, 20);
+    for (int mode = 0; mode < 2; mode++) {
+        h.in.airborne = mode == 0;
+        h.in.onGround = mode == 1;
+        const int n = 200000;
+        double t0 = nowNs();
+        for (int i = 0; i < n; i++) {
+            h.us += 4000;
+            h.in.nowUs = h.us;
+            posEkfPredict(&h.e, &h.in);
+        }
+        const double ns = (nowNs() - t0) / n;
+        const double cycles = (mode == 0 ? opsAir : opsGround) * cyc;
+        printf("11 cost, host: predict %s %.0f ns avg; G473 estimate: %.0f ops -> %.0f cycles = %.1f us avg (target <= 25 us)%s\n",
+               mode == 0 ? "airborne" : "on the ground", ns, mode == 0 ? opsAir : opsGround, cycles, cycles / mhz,
+               mode == 0 ? "" : " [zuptDecim 10: see below]");
+        if (mode == 0) {
+            CHECK(cycles / mhz <= 25.0, "predict estimate %g us over the 25 us target", cycles / mhz);
+        }
+    }
+    h.in.onGround = false;
+    h.in.airborne = true;
+    // fixes: accepted ones, three channels, with and without a heading
+    for (int yaw = 0; yaw < 2; yaw++) {
+        const int n = 20000;
+        double tot = 0;
+        for (int i = 0; i < n; i++) {
+            hovSteps(&h, 10);
+            const float p[3] = { 0, 0, 1 };
+            const double t0 = nowNs();
+            posEkfFix(&h.e, p, yaw != 0, 0.0f, h.us - 80000, 0.0f, h.us);
+            tot += nowNs() - t0;
+        }
+        const double ops = yaw ? opsFixYaw : opsFix;
+        printf("11 cost, host: position fix%s %.0f ns avg; G473 estimate: %.0f ops -> %.0f cycles = %.1f us (target <= 40 us)\n",
+               yaw ? " + heading" : "", tot / n, ops, ops * cyc, ops * cyc / mhz);
+        if (!yaw) {
+            CHECK(ops * cyc / mhz <= 40.0, "fix estimate %g us over the 40 us target", ops * cyc / mhz);
+        }
+    }
+    printf("11 cost, G473 estimates: peak airborne step with the drag updates %.1f us; disarmed on the ground %.1f us avg (zuptDecim 5), %.1f us (zuptDecim 10)\n",
+           opsAirPeak * cyc / mhz, opsGround * cyc / mhz, opsGround10 * cyc / mhz);
+    CHECK(h.e.xy.fused > 0, "fixes were not fused");
+}
+
 /* ---------------------------------------------------------------- main */
 
 // later tests are added below
@@ -1093,6 +1649,10 @@ int main(void)
     testYaw();
     testGround();
     testDragGlitch();
+    testDrag();
+    testNees();
+    testHygiene();
+    testCost();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

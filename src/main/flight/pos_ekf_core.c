@@ -21,20 +21,24 @@
 /*
  * The error-state EKF of the position loop: see pos_ekf_core.h for the model.
  *
- * Cost (float ops, a mul or an add each; a Cortex-M4F fused multiply-add makes it up to a third fewer instructions,
- * ~1.5 cycles per op counted here, loads included, G473 @ 170 MHz):
- *   predict:  quaternion, rotation, Ravg f, p/v        ~  150
- *             covariance F P F^T + Q, block-sparse     ~ 1250  (30 column/row transforms of ~57 ops: 3x3 cross and
- *                                                                 3x3 matrix-vector products only, no 15x15 product)
- *             hygiene (15 diagonal checks), mean, ring ~  100  + one atan2f for the heading history
- *             decimated updates amortised (drag 2 scalar updates / 5 steps, ~ 150-250 per step), lazy-history flush
- *             128 x 14 / 16 steps ~ 110                  => ~1800 ops = 2700 cycles = ~16 us (+ ~5 us when a
- *             decimated update falls on the step), mean < 25 us at 250 Hz (< 1 % CPU)
- *   scalar update (sparse H, nnz <= 8): h = P H^T ~ 15 nnz*2 = 240, S, K 40, Joseph upper triangle 120 x 6 = 720
- *             ~ 1000 ops
- *   position fix: 3 x (H row, gate rows ~ 300) + 3 scalar updates + history lookup (~2 x 50) + the correction
- *             (accumulated lazily: ~ 60) + injection ~ 100  => ~4800 ops = 7200 cycles = ~42 us
- *             (the 15 K+ cycles of the full 128-entry history correction are not paid at the fix, only every 16 steps)
+ * Cost, counted as float ops (a multiply or an add each, a divide or square root as ~10; the Cortex-M4F fused
+ * multiply-add makes the instruction count about a third smaller: applyF is 57 ops and 33 VFP instructions), at ~1.5
+ * cycles per op, loads included, G473 @ 170 MHz:
+ *   predict:  quaternion, rotation, Ravg f, p/v                              ~  190
+ *             covariance F P F^T + Q: 30 column/row transforms of ~50-57 ops (3x3 cross and
+ *             3x3 matrix-vector products only, no 15x15 product), Q                ~ 1350
+ *             hygiene (15 diagonal checks), rfMean, ring, one atan2f                ~  140
+ *             lazy-history flush, 128 entries x 19 ops every 16 steps               ~  150
+ *                                                                      predict    ~ 1830 ops = 16 us
+ *   scalar update (sparse H, nnz <= 8): h = P H^T 240, S/K 60, Joseph upper triangle 120 x 6 = 720  ~ 1000 ops
+ *   drag (2 scalar updates / 5 steps)      ~ +460 per step on average        => airborne step ~ 2290 ops = 20 us avg,
+ *                                                                               36 us on the step with the update
+ *   disarmed on the ground (zupt 3, gyro 3, level 2 per bundle): ~ +1600 per step => 30 us avg at zuptDecim 5,
+ *                                                                               23 us at zuptDecim 10
+ *   position fix (xy + z): 3 H rows and gates ~ 840, 3 scalar updates 3000, history lookup, lazy correction,
+ *             injection ~ 460                                          ~ 4300 ops = 38 us; with a heading ~ 5350 ops = 47 us
+ *             (the 128-entry history correction is not paid at the fix: it is accumulated and flushed every 16 steps)
+ * Code size: ~13 KB (-O2, Cortex-M4); the filter state is ~5.7 KB (P 900 B, history 2.6 KB).
  */
 
 #include <math.h>
