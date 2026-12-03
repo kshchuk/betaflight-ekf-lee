@@ -21,24 +21,18 @@
 /*
  * The error-state EKF of the position loop: see pos_ekf_core.h for the model.
  *
- * Cost, counted as float ops (a multiply or an add each, a divide or square root as ~10; the Cortex-M4F fused
- * multiply-add makes the instruction count about a third smaller: applyF is 57 ops and 33 VFP instructions), at ~1.5
- * cycles per op, loads included, G473 @ 170 MHz:
- *   predict:  quaternion, rotation, Ravg f, p/v                              ~  190
- *             covariance F P F^T + Q: 30 column/row transforms of ~50-57 ops (3x3 cross and
- *             3x3 matrix-vector products only, no 15x15 product), Q                ~ 1350
- *             hygiene (15 diagonal checks), rfMean, ring, one atan2f                ~  140
- *             lazy-history flush, 128 entries x 19 ops every 16 steps               ~  150
- *                                                                      predict    ~ 1830 ops = 16 us
- *   scalar update (sparse H, nnz <= 8): h = P H^T 240, S/K 60, Joseph upper triangle 120 x 6 = 720  ~ 1000 ops
- *   drag (2 scalar updates / 5 steps)      ~ +460 per step on average        => airborne step ~ 2290 ops = 20 us avg,
- *                                                                               36 us on the step with the update
- *   disarmed on the ground (zupt 3, gyro 3, level 2 per bundle): ~ +1600 per step => 30 us avg at zuptDecim 5,
- *                                                                               23 us at zuptDecim 10
- *   position fix (xy + z): 3 H rows and gates ~ 840, 3 scalar updates 3000, history lookup, lazy correction,
- *             injection ~ 460                                          ~ 4300 ops = 38 us; with a heading ~ 5350 ops = 47 us
- *             (the 128-entry history correction is not paid at the fix: it is accumulated and flushed every 16 steps)
- * Code size: ~13 KB (-O2, Cortex-M4); the filter state is ~5.7 KB (P 900 B, history 2.6 KB).
+ * Scheduling. posEkfPredict does the cheap per-step part (strapdown propagation, ~0.6k instructions) and at most ONE
+ * work item per call, so that no call is long and the scheduler is never held up:
+ *   1. every POS_EKF_COV_DECIM calls the covariance step F P F' + Q over the block (the F of the block's mean R f), and
+ *      the history entry (+ the lazy history flush every POS_EKF_HIST_FLUSH entries);
+ *   2. else the next stage of the oldest queued fix: [heading] -> [xy gate] -> [xy: the x and y rows as one 2x2
+ *      update] -> [z] (each stage re-reads the history at the capture time with the corrections made so far, builds
+ *      the delayed-state rows at the current delay and injects its own correction at once, so the stages are
+ *      independent updates in sequence);
+ *   3. else the pending drag scalar (one axis per window, x and y alternate) or ground scalar (one of zupt x/y/z,
+ *      gyro x/y/z, level x/y per window, round robin).
+ * posEkfFix only queues. Instruction counts (QEMU Cortex-M4F, -O2 -ffast-math) are in the commit message and
+ * src/test/posekf/qemu.
  */
 
 #include <math.h>
@@ -53,17 +47,27 @@
 #define HIST_MASK               (POS_EKF_HIST_LEN - 1)
 #define REJECT_RUN_RESET        8           // consecutive refused fixes that make the next one reset / re-anchor
 #define YAW_REJECT_RESET        8
-#define RF_TAU                  0.05f       // s, mean of R f for the delayed-state Jacobian
 #define FUTURE_FIX_US           20000       // a fix captured later than this after "now" is refused
 #define LEVEL_RATE_MAX          0.2f        // rad/s, still enough for the ground alignment
 #define LEVEL_ACC_TOL           1.0f        // m/s^2, | |f| - g | at rest
 // the drag pseudo-measurement is a weak model of the horizontal specific force: it must not touch the vertical channel
 // (p_z, v_z, ba_z) or the gyro biases, whatever the horizontal innovation says (a collision, a gust, a glitch)
 #define DRAG_FREEZE             ((1u << 2) | (1u << 5) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14))
+// zero velocity while taking off: v is pulled to 0, the biases are left alone
+#define KEEP_BIAS_FREEZE        (0x7E00u)   // states 9..14
 
 _Static_assert((POS_EKF_HIST_LEN & (POS_EKF_HIST_LEN - 1)) == 0, "history length must be a power of two");
+_Static_assert(POS_EKF_HIST_FLUSH < POS_EKF_HIST_LEN, "flush interval");
 
 enum { IP = 0, IV = 3, ITH = 6, IBA = 9, IBG = 12 };
+
+// (newlib's memset is a slow byte loop: 15 floats are cleared by hand)
+static inline void zeroN(float x[15])
+{
+    x[0] = x[1] = x[2] = x[3] = x[4] = x[5] = x[6] = x[7] = x[8] = x[9] = x[10] = x[11] = x[12] = x[13] = x[14] = 0.0f;
+}
+enum { FS_YAW = 0, FS_XYG, FS_XYF, FS_Z, FS_END };
+enum { CH_REFUSED = 0, CH_FUSE, CH_RESET };
 
 static inline float sq(float x) { return x * x; }
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
@@ -94,7 +98,7 @@ static inline void qMul(const float a[4], const float b[4], float o[4])
     o[3] = a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0];
 }
 
-// the unit quaternion of a rotation vector
+// the unit quaternion of a rotation vector: the half-angle series for the small steps, libm only beyond ~1 rad
 static inline void qExp(const float v[3], float o[4])
 {
     const float t2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
@@ -113,7 +117,7 @@ static inline void qExp(const float v[3], float o[4])
     o[3] = s * v[2];
 }
 
-static inline void qNormalise(float q[4])
+static void qNormalise(float q[4])
 {
     const float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     if (n2 > 1e-12f) {
@@ -142,14 +146,14 @@ static inline void qToR(const float q[4], float R[3][3])
 // ------------------------------------------------------------------------------------------------ covariance
 
 typedef struct {
-    float rf[3];            // dt R f
-    float Rdt[3][3];        // dt R
-    float hdt;              // dt / 2
+    float rf[3];            // sum of dt R f over the block
+    float Rdt[3][3];        // block length times the rotation
+    float hdt;              // block length / 2
 } ekfStep_t;
 
-// y = F x for the error transition in its trapezoid form (header): dv' = xv - rf x xt - Rdt xb,
+// y = F x for the error transition of a block in its trapezoid form (header): dv' = xv - rf x xt - Rdt xb,
 // dth' = xt - Rdt xg, dp' = xp + dt/2 (xv + dv'). Fills y[0..8]; the bias parts of F x are x's.
-static inline void applyF(const ekfStep_t *s, const float *x, float *y, bool needP)
+static inline __attribute__((always_inline)) void applyF(const ekfStep_t *s, const float *x, float *y, bool needP)
 {
     const float *xp = x, *xv = x + IV, *xt = x + ITH, *xb = x + IBA, *xg = x + IBG;
     float gv[3];
@@ -172,18 +176,21 @@ static inline void applyF(const ekfStep_t *s, const float *x, float *y, bool nee
 
 // P = F P F^T, block-sparse: G = F P column by column (P is symmetric: its row c is its column c), then the rows of
 // G F^T = F applied to G's rows; only the upper triangle is computed (rows 9..14 of F are the identity)
-static void covPredict(float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *s)
+static void covPredict(float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp)
 {
+    const ekfStep_t s = *sp;
     float G[9][POS_EKF_N];
     float y[9];
+#pragma GCC unroll 15
     for (int c = 0; c < POS_EKF_N; c++) {
-        applyF(s, P[c], y, true);
+        applyF(&s, P[c], y, true);
         for (int r = 0; r < 9; r++) {
             G[r][c] = y[r];
         }
     }
+#pragma GCC unroll 9
     for (int r = 0; r < 9; r++) {
-        applyF(s, G[r], y, r < 3);
+        applyF(&s, G[r], y, r < 3);
         for (int c = (r / 3) * 3; c < 9; c++) {
             P[r][c] = y[c];
         }
@@ -199,11 +206,30 @@ static void covPredict(float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *s)
 }
 
 // the diagonal inside its limits; a variance cut down scales its row and column (the correlation stays)
+static inline uint32_t fbits(float x)
+{
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    return u;
+}
+
 static void covClamp(posEkf_t *e)
 {
     const posEkfParams_t *prm = &e->p;
-    const float lo[5] = { 1e-6f, 1e-6f, 1e-7f, 1e-6f, 1e-9f };
+    static const float lo[5] = { 1e-6f, 1e-6f, 1e-7f, 1e-6f, 1e-9f };
     const float hi[5] = { 100.0f, 4.0f, 10.0f, sq(prm->accBiasMax), sq(prm->gyroBiasMax) };
+    // positive floats order like their bit patterns: a negative or NaN diagonal compares outside
+    const uint32_t loB[5] = { fbits(lo[0]), fbits(lo[1]), fbits(lo[2]), fbits(lo[3]), fbits(lo[4]) };
+    const uint32_t hiB[5] = { fbits(hi[0]), fbits(hi[1]), fbits(hi[2]), fbits(hi[3]), fbits(hi[4]) };
+    uint32_t bad = 0;
+#pragma GCC unroll 15
+    for (int i = 0; i < POS_EKF_N; i++) {
+        const uint32_t u = fbits(e->P[i][i]);
+        bad |= (u < loB[i / 3]) | (u > hiB[i / 3]);
+    }
+    if (!bad) {
+        return;
+    }
     for (int i = 0; i < POS_EKF_N; i++) {
         const int b = i / 3;
         const float d = e->P[i][i];
@@ -232,15 +258,16 @@ static void zeroCross(float P[POS_EKF_N][POS_EKF_N], int i)
 
 // ------------------------------------------------------------------------------------------------ history
 
-// the stored past (position, heading) of the newest histNew entries is corrected at once, the older ones lazily:
-// a correction (dp, dv, c, dpsi) made tau after histRefUs moves the entry s before histRefUs by
+// the stored past (position, heading correction) of the newest histNew entries is corrected at once, the older ones
+// lazily: a correction (dp, dv, c, dpsi) made tau after histRefUs moves the entry s before histRefUs by
 // dp - (tau + s) dv - (tau + s)^2 c / 2, a quadratic in s whose coefficients just add up until the flush
 static void histFlush(posEkf_t *e)
 {
     if (e->histDirty) {
-        const int nOld = (int)e->histCount - (int)e->histNew;
+        const int nNewF = e->histNew < e->histCount ? e->histNew : e->histCount;
+        const int nOld = (int)e->histCount - nNewF;
         for (int i = 0; i < nOld; i++) {
-            const int k = (e->histHead - e->histNew - i) & HIST_MASK;
+            const int k = (e->histHead - nNewF - i) & HIST_MASK;
             const float s = (int32_t)(e->histRefUs - e->histUs[k]) * 1e-6f;
             for (int a = 0; a < 3; a++) {
                 e->histP[k][a] += e->histPoly[0][a] + s * (e->histPoly[1][a] + s * e->histPoly[2][a]);
@@ -255,43 +282,46 @@ static void histFlush(posEkf_t *e)
     e->histNew = 0;
 }
 
-static void histPush(posEkf_t *e, uint32_t t)
+static void histPush(posEkf_t *e)
 {
     const int k = (e->histHead + 1) & HIST_MASK;
     e->histHead = (uint16_t)k;
-    e->histUs[k] = t;
+    e->histUs[k] = e->lastUs;
     memcpy(e->histP[k], e->pos, sizeof(e->histP[k]));
-    e->histPsi[k] = atan2f(e->R[1][0], e->R[0][0]);
+    e->histCos[k] = e->R[0][0];
+    e->histSin[k] = e->R[1][0];
+    e->histPsi[k] = 0.0f;
     if (e->histCount < POS_EKF_HIST_LEN) {
         e->histCount++;
     }
-    if (++e->histNew >= POS_EKF_HIST_FLUSH) {
-        histFlush(e);
+    if (e->histNew < POS_EKF_HIST_LEN) {
+        e->histNew++;
     }
 }
 
-// entry k with every correction made so far
-static void histGet(const posEkf_t *e, int k, float p[3], float *psi)
+// entry k with every correction made so far (position, heading correction)
+static void histGet(const posEkf_t *e, int k, float p[3], float *psiCorr)
 {
     memcpy(p, e->histP[k], 3 * sizeof(float));
-    *psi = e->histPsi[k];
+    *psiCorr = e->histPsi[k];
     if (e->histDirty && (((int)e->histHead - k) & HIST_MASK) >= (int)e->histNew) {
         const float s = (int32_t)(e->histRefUs - e->histUs[k]) * 1e-6f;
         for (int a = 0; a < 3; a++) {
             p[a] += e->histPoly[0][a] + s * (e->histPoly[1][a] + s * e->histPoly[2][a]);
         }
-        *psi += e->histPolyPsi;
+        *psiCorr += e->histPolyPsi;
     }
 }
 
-// the past follows an injected correction made at the newest entry's time: dp - T dv - T^2/2 c at age T
+// the past follows an injected correction made now (lastUs): dp - T dv - T^2/2 c at age T
 static void histCorrect(posEkf_t *e, const float dp[3], const float dv[3], const float c[3], float dpsi)
 {
     if (e->histCount == 0) {
         return;
     }
-    const uint32_t tu = e->histUs[e->histHead];
-    for (int i = 0; i < (int)e->histNew; i++) {
+    const uint32_t tu = e->lastUs;
+    const int nNew = e->histNew < e->histCount ? e->histNew : e->histCount;
+    for (int i = 0; i < nNew; i++) {
         const int k = (e->histHead - i) & HIST_MASK;
         const float T = (int32_t)(tu - e->histUs[k]) * 1e-6f;
         for (int a = 0; a < 3; a++) {
@@ -307,6 +337,98 @@ static void histCorrect(posEkf_t *e, const float dp[3], const float dv[3], const
     }
     e->histPolyPsi += dpsi;
     e->histDirty = true;
+}
+
+// the nominal state at a capture time: between two stored entries, or between the newest and the present state
+typedef struct {
+    float D, fr;            // delay to the present state (s), position in the segment
+    int k0;                 // first entry of the segment, -1: no history (the present state)
+    bool toNow;             // the segment ends at the present state
+} cap_t;
+
+static bool capLocate(const posEkf_t *e, uint32_t captureUs, uint32_t arrivalUs, cap_t *c)
+{
+    c->D = 0.0f;
+    c->fr = 0.0f;
+    c->k0 = -1;
+    c->toNow = true;
+    if ((int32_t)(captureUs - arrivalUs) > FUTURE_FIX_US) {
+        return false;
+    }
+    uint32_t tc = captureUs;
+    if ((int32_t)(tc - e->lastUs) > 0) {
+        tc = e->lastUs;
+    }
+    if (e->histCount == 0) {
+        return true;
+    }
+    const int head = e->histHead;
+    int k0 = head;
+    if ((int32_t)(e->histUs[head] - tc) > 0) {
+        k0 = -2;
+        for (int i = 1; i < (int)e->histCount; i++) {
+            const int k = (head - i) & HIST_MASK;
+            if ((int32_t)(e->histUs[k] - tc) <= 0) {
+                k0 = k;
+                break;
+            }
+        }
+        if (k0 == -2) {
+            return false;
+        }
+        c->toNow = false;
+    }
+    c->k0 = k0;
+    const uint32_t t1 = c->toNow ? e->lastUs : e->histUs[(k0 + 1) & HIST_MASK];
+    const int32_t span = (int32_t)(t1 - e->histUs[k0]);
+    c->fr = span > 0 ? clampf((float)(int32_t)(tc - e->histUs[k0]) / (float)span, 0.0f, 1.0f) : 0.0f;
+    c->D = (int32_t)(e->lastUs - tc) * 1e-6f;
+    return true;
+}
+
+static void capPos(const posEkf_t *e, const cap_t *c, float pc[3])
+{
+    if (c->k0 < 0) {
+        memcpy(pc, e->pos, 3 * sizeof(float));
+        return;
+    }
+    float p0[3], p1[3], pc0, pc1;
+    histGet(e, c->k0, p0, &pc0);
+    if (c->toNow) {
+        memcpy(p1, e->pos, sizeof(p1));
+    } else {
+        histGet(e, (c->k0 + 1) & HIST_MASK, p1, &pc1);
+    }
+    for (int a = 0; a < 3; a++) {
+        pc[a] = p0[a] + c->fr * (p1[a] - p0[a]);
+    }
+}
+
+// the heading at the capture time (libm: heading fixes only): the body x axis (cos, sin) of the segment's ends
+// interpolated, one atan2f, plus the interpolated correction
+static float capPsi(const posEkf_t *e, const cap_t *c)
+{
+    if (c->k0 < 0) {
+        return atan2f(e->R[1][0], e->R[0][0]);
+    }
+    float p[3], corr0, corr1 = 0.0f;
+    histGet(e, c->k0, p, &corr0);
+    float cs0 = e->histCos[c->k0], sn0 = e->histSin[c->k0], cs1, sn1;
+    if (c->toNow) {
+        cs1 = e->R[0][0];
+        sn1 = e->R[1][0];
+        corr1 = 0.0f;
+    } else {
+        const int k1 = (c->k0 + 1) & HIST_MASK;
+        histGet(e, k1, p, &corr1);
+        cs1 = e->histCos[k1];
+        sn1 = e->histSin[k1];
+    }
+    if (c->toNow) {
+        // the present state carries no correction of its own: the newest entry's one is the segment's
+        corr1 = corr0;
+    }
+    return atan2f(sn0 + c->fr * (sn1 - sn0), cs0 + c->fr * (cs1 - cs0)) + corr0 + c->fr * (corr1 - corr0);
 }
 
 // ------------------------------------------------------------------------------------------------ scalar updates
@@ -334,24 +456,36 @@ static inline float hDot(const hRow_t *H, const float *x)
     return s;
 }
 
-// h = P H^T
+// h = P H^T: P is symmetric, so H's rows of P are summed (contiguous)
 static inline void pHt(const float *P, const hRow_t *H, float h[POS_EKF_N])
 {
+    const float v0 = H->val[0];
+    const float *r0 = P + H->idx[0] * POS_EKF_N;
+#pragma GCC unroll 15
     for (int r = 0; r < POS_EKF_N; r++) {
-        h[r] = hDot(H, P + r * POS_EKF_N);
+        h[r] = v0 * r0[r];
+    }
+    for (int j = 1; j < H->n; j++) {
+        const float v = H->val[j];
+        const float *rj = P + H->idx[j] * POS_EKF_N;
+#pragma GCC unroll 15
+        for (int r = 0; r < POS_EKF_N; r++) {
+            h[r] += v * rj[r];
+        }
     }
 }
 
 // one scalar measurement y (innovation of the nominal state) with noise Rm: sequential Joseph update in its O(n^2)
-// form, P <- P - K h' - h K' + S K K'. The error estimate dx accumulates over a sequence of updates (the nominal state is
-// only corrected afterwards); the innovation seen by this one is y - H dx. gate2 > 0: refuse when it exceeds
-// gate2 S (nothing is changed then). freeze: bit i set leaves state i alone (Schmidt-consider: its gain is zero, the
+// form, P <- P - K h' - h K' + S K K' (one triangle, mirrored as it is written); with the optimal gain K = h / S that
+// is P - K h' and only that is computed, the full form stays for the consider updates (a frozen state's zero gain). The error estimate dx accumulates
+// over a sequence of updates; the innovation seen by this one is y - H dx. gate2 > 0: refuse when it exceeds gate2 S
+// (nothing is changed then). freeze: bit i set leaves state i alone (Schmidt-consider: its gain is zero, the
 // covariance update stays the general form that is valid for any gain).
-static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float gate2, uint16_t freeze,
-                       float dx[POS_EKF_N], float *nis)
+static bool scalarFuseH(posEkf_t *e, const hRow_t *H, const float h[POS_EKF_N], float y, float Rm, float gate2,
+                        uint16_t freeze, float dx[POS_EKF_N], float *nis)
 {
-    float h[POS_EKF_N], K[POS_EKF_N];
-    pHt(&e->P[0][0], H, h);
+    float K[POS_EKF_N];
+    float *P = &e->P[0][0];
     const float S = hDot(H, h) + Rm;
     const float inn = y - hDot(H, dx);
     if (nis) {
@@ -362,18 +496,79 @@ static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float ga
     }
     const float iS = 1.0f / S;
     for (int i = 0; i < POS_EKF_N; i++) {
-        K[i] = (freeze >> i) & 1u ? 0.0f : h[i] * iS;
-        dx[i] += K[i] * inn;
+        K[i] = h[i] * iS;
     }
-    for (int i = 0; i < POS_EKF_N; i++) {
-        const float Ki = K[i], hi = h[i], SKi = S * K[i];
-        for (int j = i; j < POS_EKF_N; j++) {
-            e->P[i][j] -= Ki * h[j] + hi * K[j] - SKi * K[j];
+    if (freeze) {
+        for (int i = 0; i < POS_EKF_N; i++) {
+            if ((freeze >> i) & 1u) {
+                K[i] = 0.0f;
+            }
         }
     }
-    for (int i = 1; i < POS_EKF_N; i++) {
-        for (int j = 0; j < i; j++) {
-            e->P[i][j] = e->P[j][i];
+    for (int i = 0; i < POS_EKF_N; i++) {
+        dx[i] += K[i] * inn;
+    }
+    if (!freeze) {
+        // the optimal gain: P - K h' - h K' + S K K' is P - K h' (K = h / S)
+        for (int i = 0; i < POS_EKF_N; i++) {
+            const float a = -K[i];
+            float *row = P + i * POS_EKF_N;
+            for (int j = i; j < POS_EKF_N; j++) {
+                const float v = row[j] + a * h[j];
+                row[j] = v;
+                P[j * POS_EKF_N + i] = v;
+            }
+        }
+        return true;
+    }
+    for (int i = 0; i < POS_EKF_N; i++) {
+        const float a = -K[i], b = S * K[i] - h[i];
+        float *row = P + i * POS_EKF_N;
+        for (int j = i; j < POS_EKF_N; j++) {
+            const float v = row[j] + a * h[j] + b * K[j];
+            row[j] = v;
+            P[j * POS_EKF_N + i] = v;
+        }
+    }
+    return true;
+}
+
+static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float gate2, uint16_t freeze,
+                       float dx[POS_EKF_N], float *nis)
+{
+    float h[POS_EKF_N];
+    pHt(&e->P[0][0], H, h);
+    return scalarFuseH(e, H, h, y, Rm, gate2, freeze, dx, nis);
+}
+
+// two independent scalar measurements of the same noise Rm at once (x and y of a position fix): the same update as
+// two sequential scalar ones, with the 2x2 innovation covariance S, K = h S^-1, P <- P - K h', in one pass over P
+static bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], const hRow_t *H1, const float h1[POS_EKF_N],
+                  const float y[2], float Rm, float dx[POS_EKF_N])
+{
+    float *P = &e->P[0][0];
+    const float s00 = hDot(H0, h0) + Rm, s11 = hDot(H1, h1) + Rm, s01 = hDot(H0, h1);
+    const float det = s00 * s11 - s01 * s01;
+    if (!(det > 0.0f)) {
+        return false;
+    }
+    const float id = 1.0f / det;
+    const float i00 = s11 * id, i11 = s00 * id, i01 = -s01 * id;
+    const float n0 = y[0] - hDot(H0, dx), n1 = y[1] - hDot(H1, dx);
+    float K0[POS_EKF_N], K1[POS_EKF_N];
+#pragma GCC unroll 15
+    for (int i = 0; i < POS_EKF_N; i++) {
+        K0[i] = h0[i] * i00 + h1[i] * i01;
+        K1[i] = h0[i] * i01 + h1[i] * i11;
+        dx[i] += K0[i] * n0 + K1[i] * n1;
+    }
+    for (int i = 0; i < POS_EKF_N; i++) {
+        const float a0 = -K0[i], a1 = -K1[i];
+        float *row = P + i * POS_EKF_N;
+        for (int j = i; j < POS_EKF_N; j++) {
+            const float v = row[j] + a0 * h0[j] + a1 * h1[j];
+            row[j] = v;
+            P[j * POS_EKF_N + i] = v;
         }
     }
     return true;
@@ -384,19 +579,21 @@ static void applyCorrection(posEkf_t *e, const float dx[POS_EKF_N])
 {
     const posEkfParams_t *prm = &e->p;
     const float *th = dx + ITH, *rf = e->rfMean;
-    float c[3];
+    float c[3], dpsi = 0.0f;
     c[0] = rf[1] * th[2] - rf[2] * th[1];
     c[1] = rf[2] * th[0] - rf[0] * th[2];
     c[2] = rf[0] * th[1] - rf[1] * th[0];
     for (int i = 0; i < 3; i++) {
         c[i] += e->R[i][0] * dx[IBA] + e->R[i][1] * dx[IBA + 1] + e->R[i][2] * dx[IBA + 2];
     }
-    float dpsi = 0.0f;
     const bool rot = th[0] != 0.0f || th[1] != 0.0f || th[2] != 0.0f;
-    float psiHead = 0.0f;
-    if (rot && e->histCount) {
-        float tmp[3];
-        histGet(e, e->histHead, tmp, &psiHead);
+    if (rot) {
+        // heading change of the body x axis b = R e1: dpsi = dth_z - b_z (b_x dth_x + b_y dth_y) / (b_x^2 + b_y^2)
+        const float bx = e->R[0][0], by = e->R[1][0], bz = e->R[2][0], n = bx * bx + by * by;
+        dpsi = th[2];
+        if (n > 0.05f) {
+            dpsi -= bz * (bx * th[0] + by * th[1]) / n;
+        }
     }
     for (int i = 0; i < 3; i++) {
         e->pos[i] += dx[IP + i];
@@ -411,9 +608,6 @@ static void applyCorrection(posEkf_t *e, const float dx[POS_EKF_N])
         qNormalise(q);
         memcpy(e->q, q, sizeof(q));
         qToR(e->q, e->R);
-        if (e->histCount) {
-            dpsi = wrapPi(atan2f(e->R[1][0], e->R[0][0]) - psiHead);
-        }
     }
     histCorrect(e, dx + IP, dx + IV, c, dpsi);
 }
@@ -452,8 +646,8 @@ void posEkfParamsDefaults(posEkfParams_t *p)
 {
     memset(p, 0, sizeof(*p));
     p->accNoise = 0.10f;
-    p->gyroNoise = 0.002f;
-    p->accBiasNoise = 0.01f;
+    p->gyroNoise = 0.005f;
+    p->accBiasNoise = 0.03f;
     p->gyroBiasNoise = 2e-4f;
     p->accBiasMax = 1.0f;
     p->gyroBiasMax = 0.1f;
@@ -473,8 +667,17 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->dbFixMax = 0.02f;
     p->reanchorMax = 0.15f;
     p->reanchorSpread = 0.05f;
-    p->dragK[0] = 0.6f;
-    p->dragK[1] = 0.9f;
+    p->gateVarMin = sq(0.03f);
+    p->refusedGateMax = 0.25f;
+    p->stepK = 3.0f;
+    p->fixVelTol = 0.5f;
+    p->dpFixMax = 0.03f;
+    p->reanchorResid = 0.02f;
+    p->reanchorVelMax = 0.5f;
+    p->reanchorLongS = 1.0f;
+    p->reanchorMaxLong = 1.0f;
+    p->dragK[0] = 0.75f;
+    p->dragK[1] = 0.75f;
     p->dragOff[0] = -0.08f;
     p->dragOff[1] = -0.085f;
     p->dragScale = 0;
@@ -484,6 +687,7 @@ void posEkfParamsDefaults(posEkfParams_t *p)
     p->dragInnovMax = 1.2f;
     p->dragDvMax = 0.05f;
     p->dragDecim = 5;
+    p->dragEvery = 2;
     p->dragRateMax = 3.0f;
     p->dragOn = true;
     p->zuptSigma = 0.02f;
@@ -521,6 +725,7 @@ void posEkfInit(posEkf_t *e, const posEkfParams_t *p)
     }
     e->q[0] = 1.0f;
     qToR(e->q, e->R);
+    memcpy(e->lastRa, e->R, sizeof(e->lastRa));
     e->rfMean[2] = GRAV;
     e->histHead = POS_EKF_HIST_LEN - 1;
     initCov(e);
@@ -531,12 +736,15 @@ void posEkfSetQuat(posEkf_t *e, const float q[4])
     memcpy(e->q, q, sizeof(e->q));
     qNormalise(e->q);
     qToR(e->q, e->R);
+    memcpy(e->lastRa, e->R, sizeof(e->lastRa));
     for (int i = 0; i < 3; i++) {
         zeroCross(e->P, ITH + i);
         e->P[ITH + i][ITH + i] = sq(i < 2 ? e->p.initSigmaTilt : e->p.initSigmaYaw);
     }
     if (e->histCount) {
-        e->histPsi[e->histHead] = atan2f(e->R[1][0], e->R[0][0]);
+        e->histCos[e->histHead] = e->R[0][0];
+        e->histSin[e->histHead] = e->R[1][0];
+        e->histPsi[e->histHead] = 0.0f;
     }
 }
 
@@ -578,121 +786,133 @@ void posEkfZeroHorizontalVelocity(posEkf_t *e)
 // ------------------------------------------------------------------------------------------------ decimated updates
 
 // drag: the body x and y specific force of a quad with props is -k v_body (+ bias and offset): a pseudo-measurement
-// of the velocity (through the attitude) and of the accelerometer bias
-static void dragUpdate(posEkf_t *e, float dx[POS_EKF_N])
+// of the velocity (through the attitude) and of the accelerometer bias. One axis per call.
+static void dragItem(posEkf_t *e)
 {
     const posEkfParams_t *prm = &e->p;
-    const float T = e->accDt;
-    float fm[3], wm2 = 0.0f;
-    for (int i = 0; i < 3; i++) {
-        fm[i] = e->accDVel[i] / T;
-        wm2 += sq(e->accDTheta[i] / T - e->bg[i]);
-    }
-    if (!prm->dragOn || wm2 > sq(prm->dragRateMax)) {
-        return;
-    }
-    float sc = 1.0f;
-    const float rpm = e->accRpm / (float)e->accCount;
-    if (prm->dragScale == 2 && rpm > 0.0f && prm->dragRpmRef > 0.0f) {
-        sc = rpm / prm->dragRpmRef;
-    } else if (prm->dragScale >= 1) {
-        sc = clampf((fm[2] - e->ba[2] + e->accOff / T) / GRAV, 0.3f, 3.0f);
-    }
+    const int a = e->dragAxis;
+    e->dragAxis ^= 1u;
+    e->dragPend = false;
+    const float u[3] = { e->R[0][a], e->R[1][a], e->R[2][a] };      // body axis a in W
     const float *v = e->vel;
-    for (int a = 0; a < 2; a++) {
-        float u[3] = { e->R[0][a], e->R[1][a], e->R[2][a] };    // body axis a in W
-        const float kD = prm->dragK[a] * sc;
-        const float vb = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-        const float y = fm[a] - (-kD * vb + e->ba[a] + prm->dragOff[a]);
-        hRow_t H;
-        H.n = 0;
-        for (int j = 0; j < 3; j++) {
-            hAdd(&H, IV + j, -kD * u[j]);
-        }
-        hAdd(&H, ITH + 0, -kD * (u[1] * v[2] - u[2] * v[1]));
-        hAdd(&H, ITH + 1, -kD * (u[2] * v[0] - u[0] * v[2]));
-        hAdd(&H, ITH + 2, -kD * (u[0] * v[1] - u[1] * v[0]));
-        hAdd(&H, IBA + a, 1.0f);
-        float nis = 0.0f;
-        if ((prm->dragInnovMax > 0.0f && fabsf(y) > prm->dragInnovMax) ||
-            !scalarFuse(e, &H, y, sq(prm->dragSigma), sq(prm->dragGate), DRAG_FREEZE, dx, &nis)) {
-            e->dragRejected++;
-        } else {
-            e->dragFused++;
-        }
-        e->dragInnov[a] = y;
-        e->dragNis = nis;
+    const float kD = prm->dragK[a] * e->dragScale;
+    const float vb = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    const float y = e->dragFm[a] - (-kD * vb + e->ba[a] + prm->dragOff[a]);
+    hRow_t H;
+    H.n = 0;
+    for (int j = 0; j < 3; j++) {
+        hAdd(&H, IV + j, -kD * u[j]);
     }
+    hAdd(&H, ITH + 0, -kD * (u[1] * v[2] - u[2] * v[1]));
+    hAdd(&H, ITH + 1, -kD * (u[2] * v[0] - u[0] * v[2]));
+    hAdd(&H, ITH + 2, -kD * (u[0] * v[1] - u[1] * v[0]));
+    hAdd(&H, IBA + a, 1.0f);
+    float dx[POS_EKF_N];
+    zeroN(dx);
+    float nis = 0.0f;
+    if ((prm->dragInnovMax > 0.0f && fabsf(y) > prm->dragInnovMax) ||
+        !scalarFuse(e, &H, y, sq(prm->dragSigma), sq(prm->dragGate), DRAG_FREEZE, dx, &nis)) {
+        e->dragRejected++;
+    } else {
+        e->dragFused++;
+        // one drag update moves the horizontal velocity and the bias by little
+        for (int i = 0; i < 2; i++) {
+            if (prm->dragDvMax > 0.0f) {
+                dx[IV + i] = clampf(dx[IV + i], -prm->dragDvMax, prm->dragDvMax);
+            }
+            if (prm->dbFixMax > 0.0f) {
+                dx[IBA + i] = clampf(dx[IBA + i], -prm->dbFixMax, prm->dbFixMax);
+            }
+        }
+        applyCorrection(e, dx);
+        covClamp(e);
+    }
+    e->dragInnov[a] = y;
+    e->dragNis = nis;
 }
 
-// on the ground: zero velocity; disarmed and still: zero rotation rate and the gravity direction
-static void groundUpdate(posEkf_t *e, float dx[POS_EKF_N])
+// the first alignment: turn the attitude so that the measured up is up (heading untouched)
+static void alignTilt(posEkf_t *e, const float fm[3], float fn)
+{
+    const float k = 1.0f / fn;
+    const float ub[3] = { fm[0] * k, fm[1] * k, fm[2] * k };
+    float uw[3], ax[3], da[POS_EKF_N];
+    zeroN(da);
+    for (int i = 0; i < 3; i++) {
+        uw[i] = e->R[i][0] * ub[0] + e->R[i][1] * ub[1] + e->R[i][2] * ub[2];
+    }
+    ax[0] = uw[1];              // uw x e3
+    ax[1] = -uw[0];
+    const float s = sqrtf(ax[0] * ax[0] + ax[1] * ax[1]);
+    if (s > 1e-6f) {
+        const float ang = atan2f(s, uw[2]) / s;
+        da[ITH] = ax[0] * ang;
+        da[ITH + 1] = ax[1] * ang;
+        applyCorrection(e, da);
+    }
+    for (int i = 0; i < 2; i++) {
+        zeroCross(e->P, ITH + i);
+        e->P[ITH + i][ITH + i] = sq(2.0f * e->p.levelSigma);     // one window's noise is in it: the next ones refine
+    }
+    e->tiltInit = true;
+}
+
+// on the ground: one of zero velocity x/y/z, zero rotation rate x/y/z, gravity direction x/y per window; the
+// rate and gravity ones only when disarmed and still
+static void groundItem(posEkf_t *e)
 {
     const posEkfParams_t *prm = &e->p;
-    const float T = e->accDt;
-    float fm[3], wm[3], fn = 0.0f, wn2 = 0.0f;
+    e->gndPend = false;
+    float fn = 0.0f;
     for (int i = 0; i < 3; i++) {
-        fm[i] = e->accDVel[i] / T;
-        wm[i] = e->accDTheta[i] / T;
-        fn += fm[i] * fm[i];
-        wn2 += sq(wm[i] - e->bg[i]);
+        fn += e->gndFm[i] * e->gndFm[i];
     }
     fn = sqrtf(fn);
-    const bool disarmed = e->accThrMax <= 0.001f;
-    const bool still = disarmed && wn2 < sq(LEVEL_RATE_MAX) && fabsf(fn - GRAV) < LEVEL_ACC_TOL;
-    if (still && !e->tiltInit) {
-        // the first alignment: turn the attitude so that the measured up is up (heading untouched)
-        const float k = 1.0f / fn;
-        float ub[3] = { fm[0] * k, fm[1] * k, fm[2] * k }, uw[3], ax[3], da[POS_EKF_N] = { 0 };
-        for (int i = 0; i < 3; i++) {
-            uw[i] = e->R[i][0] * ub[0] + e->R[i][1] * ub[1] + e->R[i][2] * ub[2];
-        }
-        ax[0] = uw[1];              // uw x e3
-        ax[1] = -uw[0];
-        ax[2] = 0.0f;
-        const float s = sqrtf(ax[0] * ax[0] + ax[1] * ax[1]);
-        if (s > 1e-6f) {
-            const float ang = atan2f(s, uw[2]) / s;
-            da[ITH] = ax[0] * ang;
-            da[ITH + 1] = ax[1] * ang;
-            applyCorrection(e, da);
-        }
-        for (int i = 0; i < 2; i++) {
-            zeroCross(e->P, ITH + i);
-            e->P[ITH + i][ITH + i] = sq(2.0f * prm->levelSigma);     // one window's noise is in it: the next ones refine
-        }
-        e->tiltInit = true;
-    }
-    for (int i = 0; i < 3; i++) {
-        hRow_t H;
-        H.n = 0;
-        hAdd(&H, IV + i, 1.0f);
-        scalarFuse(e, &H, -e->vel[i], sq(prm->zuptSigma), 0.0f, 0, dx, NULL);
-    }
-    if (!still) {
+    const bool still = e->gndStill;
+    if (still && !e->tiltInit && fn > 1.0f) {
+        alignTilt(e, e->gndFm, fn);
         return;
     }
-    for (int i = 0; i < 3; i++) {
-        hRow_t H;
-        H.n = 0;
-        hAdd(&H, IBG + i, 1.0f);
-        scalarFuse(e, &H, wm[i] - e->bg[i], sq(prm->gyroZeroSigma), 0.0f, 0, dx, NULL);
-    }
-    if (e->tiltInit) {
-        const float k = GRAV / fn;
-        for (int i = 0; i < 2; i++) {
-            hRow_t H;
-            H.n = 0;
-            hAdd(&H, ITH, GRAV * e->R[1][i]);
-            hAdd(&H, ITH + 1, -GRAV * e->R[0][i]);
-            hAdd(&H, IBA + i, 1.0f);
-            const float y = fm[i] * k - (GRAV * e->R[2][i] + e->ba[i]);
-            scalarFuse(e, &H, y, sq(prm->levelSigma * GRAV), 0.0f, 0, dx, NULL);
+    int idx = e->gndNext;
+    for (int tries = 0; tries < 8; tries++) {
+        const bool ok = idx < 3 || (still && idx < 6) || (still && e->tiltInit && fn > 1.0f);
+        if (ok) {
+            break;
         }
+        idx = (idx + 1) & 7;
+    }
+    e->gndNext = (uint8_t)((idx + 1) & 7);
+    hRow_t H;
+    H.n = 0;
+    float y, R;
+    uint16_t freeze = 0;
+    if (idx < 3) {
+        hAdd(&H, IV + idx, 1.0f);
+        y = -e->vel[idx];
+        R = sq(prm->zuptSigma);
+        freeze = e->gndKeepBias ? KEEP_BIAS_FREEZE : 0;
+    } else if (idx < 6) {
+        hAdd(&H, IBG + idx - 3, 1.0f);
+        y = e->gndWm[idx - 3] - e->bg[idx - 3];
+        R = sq(prm->gyroZeroSigma);
+    } else {
+        const int i = idx - 6;
+        hAdd(&H, ITH, GRAV * e->R[1][i]);
+        hAdd(&H, ITH + 1, -GRAV * e->R[0][i]);
+        hAdd(&H, IBA + i, 1.0f);
+        y = e->gndFm[i] * (GRAV / fn) - (GRAV * e->R[2][i] + e->ba[i]);
+        R = sq(prm->levelSigma * GRAV);
+    }
+    float dx[POS_EKF_N];
+    zeroN(dx);
+    if (scalarFuse(e, &H, y, R, 0.0f, freeze, dx, NULL)) {
+        applyCorrection(e, dx);
+        covClamp(e);
     }
 }
 
-static void decimated(posEkf_t *e, const posEkfInput_t *in)
+// the window sums of the drag / ground updates: at the end of a window the pending scalar is armed
+static void windowAccum(posEkf_t *e, const posEkfInput_t *in)
 {
     const posEkfParams_t *prm = &e->p;
     const uint8_t mode = in->onGround ? 1 : (in->airborne ? 2 : 0);
@@ -721,115 +941,42 @@ static void decimated(posEkf_t *e, const posEkfInput_t *in)
     if (e->accCount < (need ? need : 1)) {
         return;
     }
-    float dx[POS_EKF_N] = { 0 };
-    if (mode == 1) {
-        groundUpdate(e, dx);
-    } else {
-        dragUpdate(e, dx);
-        // one drag update moves the horizontal velocity and the bias by little
-        for (int a = 0; a < 2; a++) {
-            if (prm->dragDvMax > 0.0f) {
-                dx[IV + a] = clampf(dx[IV + a], -prm->dragDvMax, prm->dragDvMax);
-            }
-            if (prm->dbFixMax > 0.0f) {
-                dx[IBA + a] = clampf(dx[IBA + a], -prm->dbFixMax, prm->dbFixMax);
-            }
-        }
-    }
     e->accCount = 0;
-    bool any = false;
-    for (int i = 0; i < POS_EKF_N; i++) {
-        any = any || dx[i] != 0.0f;
-    }
-    if (any) {
-        applyCorrection(e, dx);
-        covClamp(e);
-    }
-}
-
-// ------------------------------------------------------------------------------------------------ predict
-
-void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
-{
-    const posEkfParams_t *prm = &e->p;
-    const float dt = in->dt;
-    if (!(dt > 1e-6f) || !(dt < 1.0f)) {
-        return;
-    }
-    e->strict = in->strict;
-    e->strictZ = in->strictZ;
-
-    // the accelerometer's offset with the throttle, and the uncertainty of that model as it moves
-    const float off = prm->accThrK * maxf(0.0f, in->throttle - prm->accThrKnee);
-    e->thrSlow += (in->throttle - e->thrSlow) * dt / (0.3f + dt);
-    const float offSlow = prm->accThrK * maxf(0.0f, e->thrSlow - prm->accThrKnee);
-    const float dOff = fabsf(offSlow - e->offPrev);
-    e->offPrev = offSlow;
-
-    float phi[3], f[3], dq[4], q1[4], R1[3][3], Ra[3][3];
+    const float iT = 1.0f / e->accDt;
+    float fm[3], wm[3], wn2 = 0.0f;
     for (int i = 0; i < 3; i++) {
-        phi[i] = in->dTheta[i] - e->bg[i] * dt;
-        f[i] = in->dVel[i] / dt - e->ba[i];
+        fm[i] = e->accDVel[i] * iT;
+        wm[i] = e->accDTheta[i] * iT;
+        wn2 += sq(wm[i] - e->bg[i]);
     }
-    f[2] += off;
-    qExp(phi, dq);
-    qMul(e->q, dq, q1);
-    qNormalise(q1);
-    qToR(q1, R1);
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 3; j++) {
-            Ra[i][j] = 0.5f * (e->R[i][j] + R1[i][j]);
+    if (mode == 2) {
+        if (!prm->dragOn || wn2 > sq(prm->dragRateMax)) {
+            return;
         }
-    }
-    float rf[3], a[3];
-    for (int i = 0; i < 3; i++) {
-        rf[i] = Ra[i][0] * f[0] + Ra[i][1] * f[1] + Ra[i][2] * f[2];
-        a[i] = rf[i];
-    }
-    a[2] -= GRAV;
-    for (int i = 0; i < 3; i++) {
-        e->pos[i] += (e->vel[i] + 0.5f * a[i] * dt) * dt;
-        e->vel[i] += a[i] * dt;
-    }
-
-    ekfStep_t s;
-    for (int i = 0; i < 3; i++) {
-        s.rf[i] = dt * rf[i];
-        for (int j = 0; j < 3; j++) {
-            s.Rdt[i][j] = dt * Ra[i][j];
+        float sc = 1.0f;
+        const float rpm = e->accRpm / (float)(need ? need : 1);
+        if (prm->dragScale == 2 && rpm > 0.0f && prm->dragRpmRef > 0.0f) {
+            sc = rpm / prm->dragRpmRef;
+        } else if (prm->dragScale >= 1) {
+            sc = clampf((fm[2] - e->ba[2] + e->accOff * iT) / GRAV, 0.3f, 3.0f);
         }
-    }
-    s.hdt = 0.5f * dt;
-    covPredict(e->P, &s);
-
-    const float qa = sq(prm->accNoise);
-    for (int i = 0; i < 3; i++) {
-        const float cpv = qa * dt * dt * 0.5f;
-        e->P[IP + i][IP + i] += qa * dt * dt * dt * (1.0f / 3.0f);
-        e->P[IP + i][IV + i] += cpv;
-        e->P[IV + i][IP + i] += cpv;
-        e->P[IV + i][IV + i] += qa * dt;
-        e->P[ITH + i][ITH + i] += sq(prm->gyroNoise) * dt;
-        e->P[IBA + i][IBA + i] += sq(prm->accBiasNoise) * dt;
-        e->P[IBG + i][IBG + i] += sq(prm->gyroBiasNoise) * dt;
-    }
-    e->P[IBA + 2][IBA + 2] += sq(prm->accThrKSigma) * dOff;
-    covClamp(e);
-
-    memcpy(e->q, q1, sizeof(q1));
-    memcpy(e->R, R1, sizeof(R1));
-    if (e->steps == 0) {
-        memcpy(e->rfMean, rf, sizeof(rf));
+        const uint8_t every = prm->dragEvery ? prm->dragEvery : 1;
+        if (++e->dragWin < every) {
+            return;
+        }
+        e->dragWin = 0;
+        memcpy(e->dragFm, fm, sizeof(fm));
+        e->dragScale = sc;
+        e->dragPend = true;
     } else {
-        const float al = dt / (RF_TAU + dt);
-        for (int i = 0; i < 3; i++) {
-            e->rfMean[i] += (rf[i] - e->rfMean[i]) * al;
-        }
+        const float fn = sqrtf(fm[0] * fm[0] + fm[1] * fm[1] + fm[2] * fm[2]);
+        memcpy(e->gndFm, fm, sizeof(fm));
+        memcpy(e->gndWm, wm, sizeof(wm));
+        e->gndDisarmed = e->accThrMax <= 0.001f;
+        e->gndStill = e->gndDisarmed && wn2 < sq(LEVEL_RATE_MAX) && fabsf(fn - GRAV) < LEVEL_ACC_TOL;
+        e->gndKeepBias = in->zuptKeepBias;
+        e->gndPend = true;
     }
-    e->steps++;
-    e->lastUs = in->nowUs;
-    histPush(e, in->nowUs);
-    decimated(e, in);
 }
 
 // ------------------------------------------------------------------------------------------------ vision fixes
@@ -842,20 +989,25 @@ static float fixBudget(const posEkfParams_t *prm, float gateVel, float T)
 // dp_i(tc) = dp_i - D dv_i - D^2/2 ([Rf]x dth + R dba)_i
 static void buildHpos(const posEkf_t *e, int i, float D, hRow_t *H)
 {
-    H->n = 0;
-    hAdd(H, IP + i, 1.0f);
-    if (D > 0.0f) {
-        const float k = -0.5f * D * D;
-        const float *rf = e->rfMean;
-        const float sk[3][3] = { { 0.0f, -rf[2], rf[1] }, { rf[2], 0.0f, -rf[0] }, { -rf[1], rf[0], 0.0f } };
-        hAdd(H, IV + i, -D);
-        for (int j = 0; j < 3; j++) {
-            hAdd(H, ITH + j, k * sk[i][j]);
-        }
-        for (int j = 0; j < 3; j++) {
-            hAdd(H, IBA + j, k * e->R[i][j]);
-        }
+    H->idx[0] = (uint8_t)(IP + i);
+    H->val[0] = 1.0f;
+    if (!(D > 0.0f)) {
+        H->n = 1;
+        return;
     }
+    const float k = -0.5f * D * D, *rf = e->rfMean;
+    const int j1 = i == 2 ? 0 : i + 1, j2 = j1 == 2 ? 0 : j1 + 1;      // ([rf]x)_{i,j1} = -rf_j2, ([rf]x)_{i,j2} = rf_j1
+    H->idx[1] = (uint8_t)(IV + i);
+    H->val[1] = -D;
+    H->idx[2] = (uint8_t)(ITH + j1);
+    H->val[2] = -k * rf[j2];
+    H->idx[3] = (uint8_t)(ITH + j2);
+    H->val[3] = k * rf[j1];
+    for (int j = 0; j < 3; j++) {
+        H->idx[4 + j] = (uint8_t)(IBA + j);
+        H->val[4 + j] = k * e->R[i][j];
+    }
+    H->n = 7;
 }
 
 // dpsi = dth_z - b_z (b_x dth_x + b_y dth_y) / (b_x^2 + b_y^2), b = body x axis in W; dth(tc) = dth + D R dbg
@@ -879,12 +1031,63 @@ static void buildHyaw(const posEkf_t *e, float D, hRow_t *H)
     }
 }
 
-enum { CH_REFUSED = 0, CH_FUSE, CH_RESET };
+// the refused run's innovations per axis: running sums of tau = capture time since the run began, y, tau y, y^2
+static void runAdd(posEkfChan_t *ch, const int *ax, int n, const float *y, uint32_t captureUs)
+{
+    if (ch->rejectRun == 0) {
+        ch->runCap0Us = captureUs;
+        ch->runN = ch->runSt = ch->runSt2 = 0.0f;
+        for (int i = 0; i < n; i++) {
+            ch->runSy[ax[i]] = ch->runSty[ax[i]] = ch->runSy2[ax[i]] = 0.0f;
+        }
+    }
+    const float tau = (int32_t)(captureUs - ch->runCap0Us) * 1e-6f;
+    ch->runN += 1.0f;
+    ch->runSt += tau;
+    ch->runSt2 += tau * tau;
+    for (int i = 0; i < n; i++) {
+        ch->runSy[ax[i]] += y[i];
+        ch->runSty[ax[i]] += tau * y[i];
+        ch->runSy2[ax[i]] += y[i] * y[i];
+    }
+}
 
-// the policy of a channel's fix (axes ax[0..n-1]): first fix and resets take the position, otherwise the gate
+// strict re-anchor: the run (and this fix) as a line y(t) = a + b (t - t_now) per axis; true when it is smooth
+// (rms about the line, slope) and the offset a is small, or smaller than reanchorMaxLong after a long run
+static bool runFit(const posEkfChan_t *ch, const posEkfParams_t *prm, const int *ax, int n, const float *y,
+                   uint32_t captureUs, float aOut[2], float bOut[2])
+{
+    const float tau = (int32_t)(captureUs - ch->runCap0Us) * 1e-6f;
+    const float cnt = ch->runN + 1.0f;
+    const float St = ch->runSt + tau, St2 = ch->runSt2 + tau * tau;
+    const float den = cnt * St2 - St * St;
+    if (!(den > 1e-6f)) {
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        const int a = ax[i];
+        const float Sy = ch->runSy[a] + y[i], Sty = ch->runSty[a] + tau * y[i], Sy2 = ch->runSy2[a] + y[i] * y[i];
+        const float b = (cnt * Sty - St * Sy) / den;
+        const float a0 = (Sy - b * St) / cnt;
+        const float rms = sqrtf(maxf(0.0f, Sy2 - a0 * Sy - b * Sty) / cnt);
+        const float aNow = a0 + b * tau;
+        const bool near = fabsf(aNow) <= prm->reanchorMax ||
+                          (tau >= prm->reanchorLongS && fabsf(aNow) <= prm->reanchorMaxLong);
+        if (rms > prm->reanchorResid || fabsf(b) > prm->reanchorVelMax || !near) {
+            return false;
+        }
+        aOut[i] = aNow;
+        bOut[i] = b;
+    }
+    return true;
+}
+
+// the policy of a channel's fix (axes ax[0..n-1]): first fix and resets take the position, otherwise the gate. Strict
+// (in flight, settled): a floor and a cap on the gate's variance, a check of the step from the previous fix's
+// innovation, a re-anchor only for a run that is a smooth line (runFit)
 static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool strictFlag, float gateVel,
                       const float pos[3], const float pc[3], float D, float Rn, float Rd, uint32_t captureUs,
-                      uint32_t nowUs)
+                      uint32_t arrivalUs, hRow_t Hout[2], float hout[2][POS_EKF_N])
 {
     const posEkfParams_t *prm = &e->p;
     float y[2];
@@ -892,68 +1095,97 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
         y[i] = pos[ax[i]] - pc[ax[i]];
         ch->lastInnov[ax[i]] = y[i];
     }
-    ch->lastRxUs = nowUs;
+    ch->lastRxUs = arrivalUs;
     ch->lastFixDelay = D;
     const bool strict = strictFlag && ch->initialised && gateVel > 0.0f;
     const float gap = clampf((int32_t)(captureUs - ch->lastFixCapUs) * 1e-6f, 0.0f, 2.0f);
     const bool first = !ch->initialised;
-    bool reset = first;
-    if (!reset && ch->rejectRun >= REJECT_RUN_RESET) {
-        reset = !strict;
-        if (strict) {
-            reset = true;
+
+    bool stepBad = false;
+    if (strict && ch->prevValid) {
+        const float dt = (int32_t)(captureUs - ch->prevCapUs) * 1e-6f;
+        if (dt >= 0.0f && dt < 0.2f) {
+            float d2 = 0.0f;
             for (int i = 0; i < n; i++) {
-                const int a = ax[i];
-                reset = reset && fabsf(y[i]) <= prm->reanchorMax &&
-                        maxf(ch->runMax[a], y[i]) - minf(ch->runMin[a], y[i]) <= prm->reanchorSpread;
+                d2 += sq(y[i] - ch->prevInnov[ax[i]]);
             }
+            stepBad = d2 > sq(prm->stepK * 1.41421356f * sqrtf(Rn) + prm->fixVelTol * dt);
+        }
+    }
+    bool reset = first, anchor = false;
+    float aFit[2] = { 0, 0 }, bFit[2] = { 0, 0 };
+    if (!reset && ch->rejectRun >= REJECT_RUN_RESET) {
+        if (!strict) {
+            reset = true;
+        } else if (runFit(ch, prm, ax, n, y, captureUs, aFit, bFit)) {
+            reset = anchor = true;
         }
     }
     if (reset) {
         const bool inflate = !first && !strictFlag;
-        float dp[3] = { 0.0f, 0.0f, 0.0f };
+        float dp[3] = { 0.0f, 0.0f, 0.0f }, dv[3] = { 0.0f, 0.0f, 0.0f };
         const float zero[3] = { 0.0f, 0.0f, 0.0f };
         for (int i = 0; i < n; i++) {
             const int a = ax[i];
-            dp[a] = y[i];
-            e->pos[a] += y[i];
+            dp[a] = anchor ? aFit[i] : y[i];
+            dv[a] = bFit[i];
+            e->pos[a] += dp[a];
+            e->vel[a] += dv[a];
             zeroCross(e->P, IP + a);
             e->P[IP + a][IP + a] = Rn;
+            if (anchor) {
+                // the fixes say where it is and how fast it moves: the velocity is open again, uncorrelated
+                zeroCross(e->P, IV + a);
+                e->P[IV + a][IV + a] = maxf(e->P[IV + a][IV + a], sq(0.1f));
+            }
             if (inflate) {
                 e->P[IV + a][IV + a] = maxf(e->P[IV + a][IV + a], sq(0.5f));
                 e->P[IBA + a][IBA + a] = maxf(e->P[IBA + a][IBA + a], sq(0.5f));
             }
         }
-        histCorrect(e, dp, zero, zero, 0.0f);
+        histCorrect(e, dp, dv, zero, 0.0f);
         ch->initialised = true;
         ch->rejectRun = 0;
-        ch->lastFixUs = nowUs;
+        ch->lastFixUs = arrivalUs;
         ch->lastFixCapUs = captureUs;
         ch->fused++;
+        ch->prevValid = true;
+        ch->prevCapUs = captureUs;
+        for (int i = 0; i < n; i++) {
+            ch->prevInnov[ax[i]] = 0.0f;
+        }
         return CH_RESET;
     }
 
     // the gate: the 2-dof (1-dof) NIS of the marginal H P H' + R, in strict mode with each variance capped by the
-    // error budget of the IMU's prediction since the last fused fix (frozen while a run of fixes is refused)
-    hRow_t Hr[2];
+    // error budget of the IMU's prediction since the last fused fix (frozen while a run of fixes is refused) and
+    // floored (a P that has collapsed must not make the gate collapse with it)
     float Spp[2][2] = { { 0 } };
-    float rows[2][POS_EKF_N];
     for (int i = 0; i < n; i++) {
-        buildHpos(e, ax[i], D, &Hr[i]);
-        pHt(&e->P[0][0], &Hr[i], rows[i]);
+        buildHpos(e, ax[i], D, &Hout[i]);
+        pHt(&e->P[0][0], &Hout[i], hout[i]);
     }
     for (int i = 0; i < n; i++) {
-        for (int j = 0; j < n; j++) {
-            Spp[i][j] = hDot(&Hr[i], rows[j]);
+        for (int j = i; j < n; j++) {
+            Spp[i][j] = hDot(&Hout[i], hout[j]);
         }
     }
     float rt[2] = { 1.0f, 1.0f };
     if (strict) {
-        const float budget = fixBudget(prm, gateVel, ch->rejectRun ? ch->gapAtRun : gap);
+        // the budget stops growing with the time since the last fused fix when a run of refusals begins, but then it
+        // keeps growing at half rate with the run's length (a vision that disagrees consistently wins slowly), up to
+        // refusedGateMax; a fix that fails the step check is refused whatever the budget
+        float budget = fixBudget(prm, gateVel, gap);
+        if (ch->rejectRun) {
+            const float runT = (int32_t)(captureUs - ch->runCap0Us) * 1e-6f;
+            const float b0 = fixBudget(prm, gateVel, ch->gapAtRun);
+            budget = minf(fixBudget(prm, gateVel, ch->gapAtRun + 0.5f * maxf(runT, 0.0f)),
+                          maxf(b0, sq(prm->refusedGateMax)));
+            budget = maxf(budget, b0);
+        }
         for (int i = 0; i < n; i++) {
-            if (Spp[i][i] > budget) {
-                rt[i] = sqrtf(budget / Spp[i][i]);
-            }
+            const float v = maxf(prm->gateVarMin, minf(Spp[i][i], budget));
+            rt[i] = sqrtf(v / maxf(Spp[i][i], 1e-9f));
         }
     }
     float nis;
@@ -967,7 +1199,12 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
         nis = (y[0] * y[0] * s11 - 2.0f * y[0] * y[1] * s01 + y[1] * y[1] * s00) / det;
     }
     ch->lastNis = nis;
-    if (prm->fixGate > 0.0f && nis > sq(prm->fixGate)) {
+    ch->prevValid = true;
+    ch->prevCapUs = captureUs;
+    for (int i = 0; i < n; i++) {
+        ch->prevInnov[ax[i]] = y[i];
+    }
+    if (stepBad || (prm->fixGate > 0.0f && nis > sq(prm->fixGate))) {
         for (int i = 0; i < n; i++) {
             const int a = ax[i];
             if (ch->rejectRun == 0) {
@@ -977,6 +1214,7 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
                 ch->runMax[a] = maxf(ch->runMax[a], y[i]);
             }
         }
+        runAdd(ch, ax, n, y, captureUs);
         if (ch->rejectRun == 0) {
             ch->gapAtRun = gap;
         }
@@ -989,173 +1227,371 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
     return CH_FUSE;
 }
 
-uint8_t posEkfFix(posEkf_t *e, const float pos[3], bool hasYaw, float yaw, uint32_t captureUs, float sigma,
-                  uint32_t nowUs)
+// the oldest slot is done: the queue is a ring, first in, first out
+static void fixFinish(posEkf_t *e)
+{
+    posEkfFixSlot_t *f = &e->fq[e->fqHead];
+    e->lastFixFlags = f->mask;
+    e->fixSeq++;
+    f->used = false;
+    e->fqHead = (uint8_t)((e->fqHead + 1) % POS_EKF_FIXQ);
+    e->fqCount--;
+}
+
+// the stage after `from` that has something to do (the slot is complete when there is none: stage FS_END)
+static void fixAdvance(posEkfFixSlot_t *f, int from)
+{
+    int s = from + 1;
+    for (; s < FS_END; s++) {
+        if (s == FS_YAW && f->hasYaw) {
+            break;
+        }
+        if (s == FS_XYG && (f->chanMask & POS_EKF_FIX_XY)) {
+            break;
+        }
+        if (s == FS_XYF && f->decXY == CH_FUSE) {
+            break;
+        }
+        if (s == FS_Z && (f->chanMask & POS_EKF_FIX_Z)) {
+            break;
+        }
+    }
+    f->stage = (uint8_t)s;
+}
+
+// strict: one fix moves the position, the velocity and the biases by little, over all its stages
+static inline float clampApplied(float *applied, float d, float lim)
+{
+    const float now = clampf(*applied + d, -lim, lim);
+    const float out = now - *applied;
+    *applied = now;
+    return out;
+}
+
+static void clampFix(const posEkfParams_t *prm, posEkfFixSlot_t *f, float dx[POS_EKF_N])
+{
+    for (int i = 0; i < 3; i++) {
+        if (dx[IP + i] != 0.0f && prm->dpFixMax > 0.0f) {
+            dx[IP + i] = clampApplied(&f->dpApplied[i], dx[IP + i], prm->dpFixMax);
+        }
+        if (dx[IV + i] != 0.0f && prm->dvFixMax > 0.0f) {
+            dx[IV + i] = clampApplied(&f->dvApplied[i], dx[IV + i], prm->dvFixMax);
+        }
+        if (dx[IBA + i] != 0.0f && prm->dbFixMax > 0.0f) {
+            dx[IBA + i] = clampApplied(&f->dbaApplied[i], dx[IBA + i], prm->dbFixMax);
+        }
+    }
+}
+
+// one position axis of a fix passed the gate: the scalar update (h = P H' known from the gate, or computed) and its
+// injection
+static void fixPosScalar(posEkf_t *e, posEkfFixSlot_t *f, int axis, const float pc[3], const hRow_t *H,
+                         const float *h, float Rd, bool strict)
+{
+    float dx[POS_EKF_N];
+    zeroN(dx);
+    if (h) {
+        scalarFuseH(e, H, h, f->pos[axis] - pc[axis], Rd, 0.0f, 0, dx, NULL);
+    } else {
+        scalarFuse(e, H, f->pos[axis] - pc[axis], Rd, 0.0f, 0, dx, NULL);
+    }
+    if (strict) {
+        clampFix(&e->p, f, dx);
+    }
+    applyCorrection(e, dx);
+}
+
+// one stage of the oldest queued fix (slot 0)
+static void fixStage(posEkf_t *e)
+{
+    posEkfFixSlot_t *f = &e->fq[e->fqHead];
+    const posEkfParams_t *prm = &e->p;
+    const float Rn = sq(f->sigma > 0.0f ? f->sigma : prm->fixSigma);
+    cap_t c;
+    if (!capLocate(e, f->captureUs, f->arrivalUs, &c)) {
+        e->staleFixes++;
+        f->mask = 0;
+        fixFinish(e);
+        return;
+    }
+    const float Rd = Rn + (prm->fixDelayNoise > 0.0f ? sq(prm->accNoise) * c.D * c.D * c.D * (1.0f / 3.0f) : 0.0f);
+    static const int axXY[2] = { 0, 1 };
+    static const int axZ[1] = { 2 };
+    const int32_t gapUs = (int32_t)(prm->fixTimeout * 1e6f);
+    switch (f->stage) {
+    case FS_YAW: {
+        const float meas = wrapPi(f->yaw - capPsi(e, &c));
+        if (!e->yawInit || (int32_t)(f->arrivalUs - e->lastYawFixUs) > 2 * gapUs || e->yawRejectRun >= YAW_REJECT_RESET) {
+            setHeading(e, meas);
+            e->yawInit = true;
+            e->yawRejectRun = 0;
+            e->lastYawFixUs = f->arrivalUs;
+            e->yawFused++;
+            f->mask |= POS_EKF_FIX_YAW;
+        } else {
+            e->lastYawInnov = meas;
+            bool fused = false;
+            if (fabsf(meas) <= prm->yawGate) {
+                hRow_t H;
+                buildHyaw(e, c.D, &H);
+                const float Ry = sq(prm->yawSigma) + (prm->fixDelayNoise > 0.0f ? sq(prm->gyroNoise) * c.D : 0.0f);
+                float dx[POS_EKF_N];
+    zeroN(dx);
+                fused = scalarFuse(e, &H, meas, Ry, sq(prm->fixGate), 0, dx, NULL);
+                if (fused) {
+                    applyCorrection(e, dx);
+                }
+            }
+            if (fused) {
+                e->yawRejectRun = 0;
+                e->lastYawFixUs = f->arrivalUs;
+                e->yawFused++;
+                f->mask |= POS_EKF_FIX_YAW;
+            } else {
+                e->yawRejected++;
+                if (e->yawRejectRun < UINT8_MAX) {
+                    e->yawRejectRun++;
+                }
+            }
+        }
+        break;
+    }
+    case FS_XYG: {
+        posEkfChan_t *ch = &e->xy;
+        if (ch->initialised && (int32_t)(f->arrivalUs - ch->lastRxUs) > gapUs) {
+            // back after a gap the controller flew blind: the dead-reckoned velocity is no better than none
+            if (!e->strict) {
+                ch->initialised = false;
+            }
+            restartVelXY(e);
+        }
+        float pc[3];
+        capPos(e, &c, pc);
+        hRow_t H[2];
+        float h[2][POS_EKF_N];
+        f->decXY = (uint8_t)chanDecide(e, ch, axXY, 2, e->strict, prm->gateVelXy, f->pos, pc, c.D, Rn, Rd,
+                                       f->captureUs, f->arrivalUs, H, h);
+        if (f->decXY == CH_RESET) {
+            f->mask |= POS_EKF_FIX_XY;
+        }
+        break;
+    }
+    case FS_XYF: {
+        // the gate said yes: both rows (P has moved on since), one update
+        posEkfChan_t *ch = &e->xy;
+        float pc[3];
+        capPos(e, &c, pc);
+        hRow_t H[2];
+        float h[2][POS_EKF_N], dx[POS_EKF_N];
+        zeroN(dx);
+        for (int i = 0; i < 2; i++) {
+            buildHpos(e, i, c.D, &H[i]);
+            pHt(&e->P[0][0], &H[i], h[i]);
+        }
+        const float y[2] = { f->pos[0] - pc[0], f->pos[1] - pc[1] };
+        fuse2(e, &H[0], h[0], &H[1], h[1], y, Rd, dx);
+        if (e->strict && prm->gateVelXy > 0.0f) {
+            clampFix(prm, f, dx);
+        }
+        applyCorrection(e, dx);
+        ch->rejectRun = 0;
+        ch->lastFixUs = f->arrivalUs;
+        ch->lastFixCapUs = f->captureUs;
+        ch->fused++;
+        f->mask |= POS_EKF_FIX_XY;
+        break;
+    }
+    case FS_Z: {
+        posEkfChan_t *ch = &e->z;
+        float pc[3];
+        capPos(e, &c, pc);
+        const bool strict = e->strictZ && ch->initialised && prm->gateVelZ > 0.0f;
+        hRow_t H[2];
+        float h[2][POS_EKF_N];
+        const int dec = chanDecide(e, ch, axZ, 1, e->strictZ, prm->gateVelZ, f->pos, pc, c.D, Rn, Rd, f->captureUs,
+                                   f->arrivalUs, H, h);
+        if (dec == CH_RESET) {
+            f->mask |= POS_EKF_FIX_Z;
+        } else if (dec == CH_FUSE) {
+            fixPosScalar(e, f, 2, pc, &H[0], h[0], Rd, strict);
+            ch->rejectRun = 0;
+            ch->lastFixUs = f->arrivalUs;
+            ch->lastFixCapUs = f->captureUs;
+            ch->fused++;
+            f->mask |= POS_EKF_FIX_Z;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    fixAdvance(f, f->stage);
+    if (f->stage == FS_END) {
+        fixFinish(e);
+    }
+}
+
+bool posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool hasYaw, float yaw,
+                   uint32_t captureUs, float sigma, uint32_t nowUs)
+{
+    const uint8_t mask = (uint8_t)(chanMask & (POS_EKF_FIX_XY | POS_EKF_FIX_Z));
+    if (!hasYaw && !mask) {
+        e->lastFixFlags = 0;
+        e->fixSeq++;
+        return true;
+    }
+    if (e->fqCount >= POS_EKF_FIXQ) {
+        e->fixDropped++;
+        return false;
+    }
+    posEkfFixSlot_t *f = &e->fq[(e->fqHead + e->fqCount) % POS_EKF_FIXQ];
+    e->fqCount++;
+    memset(f, 0, sizeof(*f));
+    f->used = true;
+    f->hasYaw = hasYaw;
+    f->chanMask = mask;
+    f->decXY = CH_REFUSED;
+    memcpy(f->pos, pos, sizeof(f->pos));
+    f->yaw = yaw;
+    f->sigma = sigma;
+    f->captureUs = captureUs;
+    f->arrivalUs = nowUs;
+    fixAdvance(f, -1);
+    return true;
+}
+
+bool posEkfFix(posEkf_t *e, const float pos[3], bool hasYaw, float yaw, uint32_t captureUs, float sigma,
+               uint32_t nowUs)
 {
     return posEkfFixMask(e, pos, POS_EKF_FIX_XY | POS_EKF_FIX_Z, hasYaw, yaw, captureUs, sigma, nowUs);
 }
 
-uint8_t posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool hasYaw, float yaw,
-                      uint32_t captureUs, float sigma, uint32_t nowUs)
+uint8_t posEkfFixPending(const posEkf_t *e)
+{
+    return e->fqCount;
+}
+
+// ------------------------------------------------------------------------------------------------ predict
+
+// the covariance step of the block of predicts since the last one, and the history entry
+static void covBlock(posEkf_t *e)
 {
     const posEkfParams_t *prm = &e->p;
-    const float sg = sigma > 0.0f ? sigma : prm->fixSigma;
-    const float Rn = sq(sg);
-    uint8_t mask = 0;
-    e->lastFixFlags = 0;
-
-    // the nominal state at the capture time
-    float pc[3], psiC, D = 0.0f;
-    if (e->histCount > 0) {
-        if ((int32_t)(captureUs - nowUs) > FUTURE_FIX_US) {
-            e->staleFixes++;
-            return 0;
-        }
-        uint32_t tc = captureUs;
-        if ((int32_t)(tc - e->lastUs) > 0) {
-            tc = e->lastUs;
-        }
-        int found = -1;
-        for (int i = 0; i < (int)e->histCount; i++) {
-            if ((int32_t)(e->histUs[(e->histHead - i) & HIST_MASK] - tc) <= 0) {
-                found = i;
-                break;
-            }
-        }
-        if (found < 0) {
-            e->staleFixes++;
-            return 0;
-        }
-        const int k = (e->histHead - found) & HIST_MASK;
-        histGet(e, k, pc, &psiC);
-        if (found > 0) {
-            const int k1 = (k + 1) & HIST_MASK;
-            float p1[3], psi1;
-            histGet(e, k1, p1, &psi1);
-            const int32_t span = (int32_t)(e->histUs[k1] - e->histUs[k]);
-            const float fr = span > 0 ? clampf((float)(int32_t)(tc - e->histUs[k]) / (float)span, 0.0f, 1.0f) : 0.0f;
-            for (int a = 0; a < 3; a++) {
-                pc[a] += fr * (p1[a] - pc[a]);
-            }
-            psiC += fr * wrapPi(psi1 - psiC);
-            D = (int32_t)(e->lastUs - tc) * 1e-6f;
-        }
-    } else {
-        memcpy(pc, e->pos, sizeof(pc));
-        psiC = posEkfYaw(e);
-    }
-    const int32_t gapUs = (int32_t)(prm->fixTimeout * 1e6f);
-
-    // heading first: a new heading changes R, which the position rows use
-    bool yawFuse = false;
-    float yawInnov = 0.0f;
-    if (hasYaw) {
-        const float meas = wrapPi(yaw - psiC);
-        if (!e->yawInit || (int32_t)(nowUs - e->lastYawFixUs) > 2 * gapUs || e->yawRejectRun >= YAW_REJECT_RESET) {
-            setHeading(e, meas);
-            e->yawInit = true;
-            e->yawRejectRun = 0;
-            e->lastYawFixUs = nowUs;
-            e->yawFused++;
-            mask |= POS_EKF_FIX_YAW;
-        } else {
-            yawInnov = meas;
-            e->lastYawInnov = meas;
-            if (fabsf(meas) > prm->yawGate) {
-                e->yawRejected++;
-                e->yawRejectRun++;
-            } else {
-                yawFuse = true;
-            }
+    const float D = e->blkDt;
+    ekfStep_t s;
+    for (int i = 0; i < 3; i++) {
+        s.rf[i] = e->blkRf[i];
+        for (int j = 0; j < 3; j++) {
+            s.Rdt[i][j] = D * e->lastRa[i][j];
         }
     }
-
-    // the delayed measurement's noise: the process noise of the delay window is part of what the fix says about the
-    // state now
-    const float Rd = Rn + (prm->fixDelayNoise > 0.0f ? sq(prm->accNoise) * D * D * D * (1.0f / 3.0f) : 0.0f);
-    static const int axXY[2] = { 0, 1 };
-    static const int axZ[1] = { 2 };
-    int decXY = CH_REFUSED, decZ = CH_REFUSED;
-    bool strictXY = false, strictZ = false;
-    if (chanMask & POS_EKF_FIX_XY) {
-        if (e->xy.initialised && (int32_t)(nowUs - e->xy.lastRxUs) > gapUs) {
-            // back after a gap the controller flew blind: the dead-reckoned velocity is no better than none
-            if (!e->strict) {
-                e->xy.initialised = false;
-            }
-            restartVelXY(e);
-        }
-        strictXY = e->strict && e->xy.initialised && prm->gateVelXy > 0.0f;
-        decXY = chanDecide(e, &e->xy, axXY, 2, e->strict, prm->gateVelXy, pos, pc, D, Rn, Rd, captureUs, nowUs);
-        if (decXY == CH_RESET) {
-            mask |= POS_EKF_FIX_XY;
-        }
+    s.hdt = 0.5f * D;
+    covPredict(e->P, &s);
+    const float qa = sq(prm->accNoise);
+    for (int i = 0; i < 3; i++) {
+        const float cpv = qa * D * D * 0.5f;
+        e->P[IP + i][IP + i] += qa * D * D * D * (1.0f / 3.0f);
+        e->P[IP + i][IV + i] += cpv;
+        e->P[IV + i][IP + i] += cpv;
+        e->P[IV + i][IV + i] += qa * D;
+        e->P[ITH + i][ITH + i] += sq(prm->gyroNoise) * D;
+        e->P[IBA + i][IBA + i] += sq(prm->accBiasNoise) * D;
+        e->P[IBG + i][IBG + i] += sq(prm->gyroBiasNoise) * D;
     }
-    if (chanMask & POS_EKF_FIX_Z) {
-        strictZ = e->strictZ && e->z.initialised && prm->gateVelZ > 0.0f;
-        decZ = chanDecide(e, &e->z, axZ, 1, e->strictZ, prm->gateVelZ, pos, pc, D, Rn, Rd, captureUs, nowUs);
-        if (decZ == CH_RESET) {
-            mask |= POS_EKF_FIX_Z;
-        }
-    }
-
-    // the scalar updates of what passed the gates, one error estimate for all, one injection
-    float dx[POS_EKF_N] = { 0 };
-    bool upd = false;
-    hRow_t H;
-    if (decXY == CH_FUSE) {
-        for (int i = 0; i < 2; i++) {
-            buildHpos(e, i, D, &H);
-            scalarFuse(e, &H, pos[i] - pc[i], Rd, 0.0f, 0, dx, NULL);
-        }
-        e->xy.rejectRun = 0;
-        e->xy.lastFixUs = nowUs;
-        e->xy.lastFixCapUs = captureUs;
-        e->xy.fused++;
-        mask |= POS_EKF_FIX_XY;
-        upd = true;
-    }
-    if (decZ == CH_FUSE) {
-        buildHpos(e, 2, D, &H);
-        scalarFuse(e, &H, pos[2] - pc[2], Rd, 0.0f, 0, dx, NULL);
-        e->z.rejectRun = 0;
-        e->z.lastFixUs = nowUs;
-        e->z.lastFixCapUs = captureUs;
-        e->z.fused++;
-        mask |= POS_EKF_FIX_Z;
-        upd = true;
-    }
-    if (yawFuse) {
-        buildHyaw(e, D, &H);
-        const float Ry = sq(prm->yawSigma) + (prm->fixDelayNoise > 0.0f ? sq(prm->gyroNoise) * D : 0.0f);
-        if (scalarFuse(e, &H, yawInnov, Ry, sq(prm->fixGate), 0, dx, NULL)) {
-            e->yawRejectRun = 0;
-            e->lastYawFixUs = nowUs;
-            e->yawFused++;
-            mask |= POS_EKF_FIX_YAW;
-            upd = true;
-        } else {
-            e->yawRejected++;
-            if (e->yawRejectRun < UINT8_MAX) {
-                e->yawRejectRun++;
-            }
-        }
-    }
-    if (upd) {
-        if ((strictXY && decXY == CH_FUSE) || (strictZ && decZ == CH_FUSE)) {
-            // strict: one fix moves the velocity and the biases by little
-            for (int i = 0; i < 3; i++) {
-                if (prm->dvFixMax > 0.0f) {
-                    dx[IV + i] = clampf(dx[IV + i], -prm->dvFixMax, prm->dvFixMax);
-                }
-                if (prm->dbFixMax > 0.0f) {
-                    dx[IBA + i] = clampf(dx[IBA + i], -prm->dbFixMax, prm->dbFixMax);
-                }
-            }
-        }
-        applyCorrection(e, dx);
-    }
+    e->P[IBA + 2][IBA + 2] += e->blkQbaz;
     covClamp(e);
-    e->lastFixFlags = mask;
-    return mask;
+    e->blkCount = 0;
+    e->blkDt = 0.0f;
+    e->blkQbaz = 0.0f;
+    e->blkRf[0] = e->blkRf[1] = e->blkRf[2] = 0.0f;
+    histPush(e);
+}
+
+static void workItem(posEkf_t *e)
+{
+    // the lazy history correction is flushed in a call of its own, before the fix stages when it is overdue
+    const bool flushDue = e->histNew >= POS_EKF_HIST_FLUSH;
+    if (flushDue && (!e->fqCount || e->histNew >= POS_EKF_HIST_FLUSH + 8)) {
+        histFlush(e);
+    } else if (e->fqCount) {
+        fixStage(e);
+    } else if (flushDue) {
+        histFlush(e);
+    } else if (e->dragPend) {
+        dragItem(e);
+    } else if (e->gndPend) {
+        groundItem(e);
+    }
+}
+
+void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
+{
+    const posEkfParams_t *prm = &e->p;
+    const float dt = in->dt;
+    if (!(dt > 1e-6f) || !(dt < 1.0f)) {
+        return;
+    }
+    e->strict = in->strict;
+    e->strictZ = in->strictZ;
+
+    // the accelerometer's offset with the throttle, and the uncertainty of that model as it moves
+    const float off = prm->accThrK * maxf(0.0f, in->throttle - prm->accThrKnee);
+    e->thrSlow += (in->throttle - e->thrSlow) * dt / (0.3f + dt);
+    const float offSlow = prm->accThrK * maxf(0.0f, e->thrSlow - prm->accThrKnee);
+    e->blkQbaz += sq(prm->accThrKSigma) * fabsf(offSlow - e->offPrev);
+    e->offPrev = offSlow;
+
+    float phi[3], f[3], dq[4], q1[4], R1[3][3];
+    for (int i = 0; i < 3; i++) {
+        phi[i] = in->dTheta[i] - e->bg[i] * dt;
+        f[i] = in->dVel[i] / dt - e->ba[i];
+    }
+    f[2] += off;
+    qExp(phi, dq);
+    qMul(e->q, dq, q1);
+    {
+        // first-order renormalisation: q stays unit to ~1e-7, injections normalise exactly
+        const float n2 = q1[0] * q1[0] + q1[1] * q1[1] + q1[2] * q1[2] + q1[3] * q1[3];
+        const float k = 1.5f - 0.5f * n2;
+        q1[0] *= k; q1[1] *= k; q1[2] *= k; q1[3] *= k;
+    }
+    qToR(q1, R1);
+    float rf[3], a[3];
+    for (int i = 0; i < 3; i++) {
+        float ra[3];
+        for (int j = 0; j < 3; j++) {
+            ra[j] = 0.5f * (e->R[i][j] + R1[i][j]);
+            e->lastRa[i][j] = ra[j];
+        }
+        rf[i] = ra[0] * f[0] + ra[1] * f[1] + ra[2] * f[2];
+        a[i] = rf[i];
+    }
+    a[2] -= GRAV;
+    for (int i = 0; i < 3; i++) {
+        e->pos[i] += (e->vel[i] + 0.5f * a[i] * dt) * dt;
+        e->vel[i] += a[i] * dt;
+        e->blkRf[i] += rf[i] * dt;
+    }
+    e->blkDt += dt;
+    e->blkCount++;
+
+    memcpy(e->q, q1, sizeof(q1));
+    memcpy(e->R, R1, sizeof(R1));
+    if (e->steps == 0) {
+        memcpy(e->rfMean, rf, sizeof(rf));
+    } else {
+        const float al = minf(1.0f, dt * 20.0f);        // ~50 ms mean of R f for the delayed-state rows
+        for (int i = 0; i < 3; i++) {
+            e->rfMean[i] += (rf[i] - e->rfMean[i]) * al;
+        }
+    }
+    e->steps++;
+    e->lastUs = in->nowUs;
+
+    windowAccum(e, in);
+    if (e->blkCount >= POS_EKF_COV_DECIM) {
+        covBlock(e);
+    } else {
+        workItem(e);
+    }
 }
