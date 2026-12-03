@@ -823,14 +823,17 @@ static void dragItem(posEkf_t *e)
         const float kD = prm->dragK[a] * e->dragScale;
         const float vb = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
         y[a] = e->dragFm[a] - (-kD * vb + e->ba[a] + prm->dragOff[a]);
-        H[a].n = 0;
-        for (int j = 0; j < 3; j++) {
-            hAdd(&H[a], IV + j, -kD * u[j]);
+        // (the seven entries without the zero checks of hAdd: this row is built every drag window)
+        static const uint8_t idx[6] = { IV, IV + 1, IV + 2, ITH, ITH + 1, ITH + 2 };
+        const float val[6] = { -kD * u[0], -kD * u[1], -kD * u[2], -kD * (u[1] * v[2] - u[2] * v[1]),
+                               -kD * (u[2] * v[0] - u[0] * v[2]), -kD * (u[0] * v[1] - u[1] * v[0]) };
+        for (int j = 0; j < 6; j++) {
+            H[a].idx[j] = idx[j];
+            H[a].val[j] = val[j];
         }
-        hAdd(&H[a], ITH + 0, -kD * (u[1] * v[2] - u[2] * v[1]));
-        hAdd(&H[a], ITH + 1, -kD * (u[2] * v[0] - u[0] * v[2]));
-        hAdd(&H[a], ITH + 2, -kD * (u[0] * v[1] - u[1] * v[0]));
-        hAdd(&H[a], IBA + a, 1.0f);
+        H[a].idx[6] = (uint8_t)(IBA + a);
+        H[a].val[6] = 1.0f;
+        H[a].n = 7;
         ok[a] = !(prm->dragInnovMax > 0.0f && fabsf(y[a]) > prm->dragInnovMax);
         e->dragInnov[a] = y[a];
     }
