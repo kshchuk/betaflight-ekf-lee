@@ -55,10 +55,10 @@
  *   - the drag update is a Schmidt-consider update (no gain on p_z, v_z, ba_z, bg), refuses innovations beyond
  *     dragInnovMax and applies at most dragDvMax / dbFixMax; zuptKeepBias freezes the biases of the zero-velocity update.
  *   - CPU budget (<= 5k Cortex-M4 instructions per posEkfPredict call, 3.5k on average, a fix call <= 1k): the
- *     covariance step runs every POS_EKF_COV_DECIM predicts over the block (mean R f, last rotation), the history is
+ *     covariance step runs every POS_EKF_COV_DT of predicts over the block (mean R f, last rotation), the history is
  *     stored at that rate, and ONE work item runs per predict: a queued fix's stages, a drag or ground scalar, the lazy
  *     history flush. posEkfFix only queues; the result is asynchronous (fixSeq, lastFixFlags). A fix is fused with a
- *     covariance up to POS_EKF_COV_DECIM - 1 predicts old and each stage injects its own correction (sequential
+ *     covariance up to POS_EKF_COV_DT old and each stage injects its own correction (sequential
  *     updates, x and y as one 2x2 update). With the optimal gain the Joseph form is P - K h', which is what is computed;
  *     the full form is used for the consider updates.
  *   - strict fix policy v2 (replay-tuned): gate variance floored at gateVarMin and capped by the error budget, which keeps
@@ -82,11 +82,12 @@
 #include <stdint.h>
 
 #define POS_EKF_N               15
-#ifndef POS_EKF_COV_DECIM
-#define POS_EKF_COV_DECIM       4       // predicts per covariance step (and per stored history entry)
-#endif
+// The scheduling is by time, not by predicts, so a task that runs slower than 250 Hz keeps the same behaviour:
+#define POS_EKF_COV_DT          0.014f  // s of predicts per covariance step (and per stored history entry): 4 predicts at 250 Hz
+#define POS_EKF_STEP_DT         0.004f  // s: the predict period the per-call work is sized for (n items = dt / this, 1..3)
+#define POS_EKF_HIST_SPAN_US    600000  // us: older history is not used (a fix that old is stale)
 #ifndef POS_EKF_HIST_LEN
-#define POS_EKF_HIST_LEN        32      // power of two: stored every COV_DECIM predicts, 512 ms at 250 Hz
+#define POS_EKF_HIST_LEN        64      // power of two: an entry per >= 14 ms, 512 ms need ~37, however fast the predicts
 #endif
 #ifndef POS_EKF_HIST_FLUSH
 #define POS_EKF_HIST_FLUSH      8       // stored entries between flushes of the lazy history correction
@@ -198,7 +199,7 @@ typedef struct posEkf_s {
     float P[POS_EKF_N][POS_EKF_N];
     float R[3][3];              // body -> W, cached from q
 
-    // history of the nominal position and heading (the state every POS_EKF_COV_DECIM predicts); the heading is kept
+    // history of the nominal position and heading (the state every POS_EKF_COV_DT); the heading is kept
     // as the body x axis (histCos, histSin = R[0][0], R[1][0]) plus an additive correction, atan2f is only called for
     // a heading fix
     uint32_t histUs[POS_EKF_HIST_LEN];
@@ -214,7 +215,6 @@ typedef struct posEkf_s {
     float histPolyPsi;
 
     // covariance block: the predicts since the last covariance step
-    uint8_t blkCount;
     float blkDt, blkQbaz, blkRf[3];        // sum of dt, accThrK model noise, sum of dt R f
     float lastRa[3][3];
 
@@ -224,7 +224,8 @@ typedef struct posEkf_s {
     uint16_t fixSeq, fixDropped;           // fixes completed (lastFixFlags is theirs), fixes refused for a full queue
     bool dragPend;
     uint8_t dragWin;
-    uint16_t tiltCnt;
+    float tiltAccDt;
+    float workCredit;          // work items owed: dt / POS_EKF_STEP_DT per predict, spent one per item
     bool tiltPend;
     float tiltUp[3];
     uint8_t dragAxis;
@@ -262,7 +263,7 @@ typedef struct posEkf_s {
 void posEkfParamsDefaults(posEkfParams_t *p);
 void posEkfInit(posEkf_t *e, const posEkfParams_t *p);
 void posEkfSetQuat(posEkf_t *e, const float q[4]);              // attitude from the host's AHRS (tilt prior only)
-// propagate; then ONE work item: the covariance step every POS_EKF_COV_DECIM calls, else the next stage of a queued
+// propagate; then one work item per POS_EKF_STEP_DT of dt (1..3): the covariance step every POS_EKF_COV_DT, else the next stage of a queued
 // fix, else a drag / ground scalar update. <= ~4.5k instructions per call on a Cortex-M4F.
 void posEkfPredict(posEkf_t *e, const posEkfInput_t *in);
 // queue a fix (copies it, ~100 instructions): true if queued, false when the queue is full (fixDropped counts them).

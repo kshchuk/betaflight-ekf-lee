@@ -418,7 +418,7 @@ static void errD(const dstate_t *t, const dstate_t *n, double dx[15])
 
 static void testJacobian(void)
 {
-    // the covariance step is taken over a block of POS_EKF_COV_DECIM predicts: its F against the finite differences of
+    // the covariance step is taken over a block of POS_EKF_COV_DT of predicts: its F against the finite differences of
     // the nominal propagation over the same predicts (the reference is the exact product of the steps; the block F is
     // built from the block's mean R f and the last rotation)
     rng_t rg = rngSeed(3);
@@ -426,9 +426,12 @@ static void testJacobian(void)
     posEkfParamsDefaults(&prm);
     quiet(&prm);
     double worst = 0, worstSkew = 0;
-    const int nb = POS_EKF_COV_DECIM;
     for (int trial = 0; trial < 12; trial++) {
         const double dt = 0.002 + 0.004 * urand(&rg);
+        int nb = 0;
+        for (float acc = 0.0f; acc < POS_EKF_COV_DT; acc += (float)dt) {
+            nb++;               // predicts in a block of this dt
+        }
         dstate_t s;
         memset(&s, 0, sizeof(s));
         eulerR((urand(&rg) - 0.5) * 6.0, (urand(&rg) - 0.5) * 1.0, (urand(&rg) - 0.5) * 1.0, s.R);
@@ -516,7 +519,7 @@ static void testJacobian(void)
             }
         }
     }
-    printf("3 Jacobian (block of %d predicts): max |F_core - F_fd| %.2g (dv<-dbg %.2g, the dropped dt^2 R[f]x terms)\n", nb, worst, worstSkew);
+    printf("3 Jacobian (blocks of %.0f ms): max |F_core - F_fd| %.2g (dv<-dbg %.2g, the dropped dt^2 R[f]x terms)\n", POS_EKF_COV_DT * 1000.0, worst, worstSkew);
 }
 
 /* ---------------------------------------------------------------- 4: delayed fusion */
@@ -2004,6 +2007,54 @@ static void testLockout(void)
     CHECK(divergedOn <= divergedOff && tiltMaxOn < 15.0, "lock-out with the anchor: %d diverged (%d without), tilt up to %g deg", divergedOn, divergedOff, tiltMaxOn);
 }
 
+/* ---------------------------------------------------------------- a slower (or faster) task */
+
+// the scheduling is by time: a task at 500..60 Hz with 30 Hz fixes (heading in every other one), the drag and the anchor
+// on: nothing dropped, every fix processed, the hover held, the windows and the anchor running at their rates
+static void testSlowTask(void)
+{
+    static const double dts[6] = { 0.002, 0.004, 0.006, 0.008, 0.012, 0.016 };
+    posEkfParams_t prm;
+    posEkfParamsDefaults(&prm);
+    for (int v = 0; v < 6; v++) {
+        const double dt = dts[v];
+        hov_t h;
+        hovInit(&h, &prm);
+        h.in.dt = (float)dt;
+        h.in.dVel[2] = (float)(G0 * dt);
+        h.in.airborne = true;
+        h.in.strict = h.in.strictZ = true;
+        h.in.upValid = true;
+        h.in.upBody[2] = 1.0f;
+        rng_t rg = rngSeed(40 + v);
+        const double tEnd = 12.0;
+        double t = 0, nextFix = 0.1;
+        int queued = 0;
+        double maxErr = 0;
+        uint32_t us = 0;
+        while (t < tEnd) {
+            t += dt;
+            us += (uint32_t)lround(dt * 1e6);
+            h.in.nowUs = us;
+            h.in.rpm = 0.0f;
+            posEkfPredict(&h.e, &h.in);
+            if (t >= nextFix) {
+                nextFix += 1.0 / 30.0;
+                const float p[3] = { (float)(0.01 * nrand(&rg)), (float)(0.01 * nrand(&rg)), (float)(1.0 + 0.01 * nrand(&rg)) };
+                queued += posEkfFix(&h.e, p, (queued & 1) != 0, 0.0f, us - 80000, 0.0f, us);
+            }
+            if (t > 3.0) {
+                maxErr = fmax(maxErr, hypot(h.e.pos[0], h.e.pos[1]));
+            }
+        }
+        const int pending = posEkfFixPending(&h.e);
+        printf("   slow task dt %2.0f ms: %d fixes queued, %d completed (+%d pending), %d dropped, drag fused %d, anchor %d, hold error %.3f m, hist %d entries\n",
+               dt * 1000, queued, h.e.fixSeq, pending, h.e.fixDropped, h.e.dragFused, h.e.tiltRefFused, maxErr, h.e.histCount);
+        CHECK(h.e.fixDropped == 0 && h.e.fixSeq + pending == queued, "dt %g: dropped %d completed %d pending %d queued %d", dt, h.e.fixDropped, h.e.fixSeq, pending, queued);
+        CHECK(maxErr < 0.03 && h.e.dragFused > 100 && h.e.tiltRefFused >= 8, "dt %g: hold %g drag %d anchor %d", dt, maxErr, h.e.dragFused, h.e.tiltRefFused);
+    }
+}
+
 /* ---------------------------------------------------------------- main */
 
 // later tests are added below
@@ -2020,6 +2071,7 @@ int main(void)
     testZuptKeepBias();
     testTiltAnchor();
     testLockout();
+    testSlowTask();
     testDrag();
     testNees();
     testHygiene();
