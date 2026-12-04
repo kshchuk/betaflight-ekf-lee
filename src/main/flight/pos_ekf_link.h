@@ -120,6 +120,7 @@ typedef struct posEkfLinkIn_s {
     bool armed;
     bool upValid;           // upBody is Betaflight's attitude (anchors the EKF's tilt, yaw-free)
     float upBody[3];        // Betaflight's earth-up unit vector in the body FLU frame: rMat's third row
+    uint32_t t0Cycles, deadlineCycles;     // the task's start on the cycle counter and its deadline in cycles after it (0: none)
 } posEkfLinkIn_t;
 
 typedef struct posEkfLink_s {

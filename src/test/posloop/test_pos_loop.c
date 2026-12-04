@@ -1499,6 +1499,8 @@ int main(int argc, char **argv)
            ekfCost.calls, ekfCost.max, ekfCost.maxFast, 0.8f / POS_EKF_REF_DT, ekfCost.calls ? ekfCost.sum / ekfCost.calls : 0.0,
            POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET + POS_EKF_LINK_COST);
     CHECK(ekfCost.calls > 100000 && ekfCost.over == 0, "EKF task calls above the cost bound: %u of %u (max %u)", ekfCost.over, ekfCost.calls, ekfCost.max);
+    // (the tasks of 640 Hz and faster: the nominal step, the link and at most 1.25 times the budget, 2.4k modelled instructions)
+    CHECK(ekfCost.maxFast <= POS_EKF_PRED_COST + POS_EKF_LINK_COST + (uint32_t)(1.25f * POS_EKF_CALL_BUDGET), "EKF task calls of fast tasks above %u: %u", POS_EKF_PRED_COST + POS_EKF_LINK_COST + (uint32_t)(1.25f * POS_EKF_CALL_BUDGET), ekfCost.maxFast);
 #endif
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;

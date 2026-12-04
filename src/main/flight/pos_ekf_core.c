@@ -45,6 +45,11 @@
 #ifdef USE_POS_EKF_PROF
 #include "flight/pos_ekf_prof.h"
 #endif
+#ifdef USE_POS_LOOP     // the firmware: the deadline reads the DWT cycle counter
+#include "platform.h"
+#include "drivers/system.h"
+#define POS_EKF_CYCLES()    getCycleCounter()
+#endif
 
 // (the qemu bench times every item through these)
 #ifndef POS_EKF_ITEM_BEGIN
@@ -2286,6 +2291,8 @@ EKF_FAST_CODE void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
     }
     e->strict = in->strict;
     e->strictZ = in->strictZ;
+    e->t0Cycles = in->t0Cycles;
+    e->deadlineCycles = in->deadlineCycles;
 
     // the accelerometer's offset with the throttle, and the uncertainty of that model as it moves
     const float off = prm->accThrK * maxf(0.0f, in->throttle - prm->accThrKnee);
@@ -2396,13 +2403,24 @@ EKF_FAST_CODE void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
         if (item == POS_EKF_ITEM_NONE) {
             break;
         }
-        const uint32_t cost = costOf(e, item);      // (before it runs: a covariance update that is done is no longer 1 or 2 rows)
+        const uint32_t cost = costOf(e, item);
         if (cost > e->credit || spent + cost > cap) {
             break;
         }
+#ifdef POS_EKF_CYCLES
+        // the deadline (the firmware): the item must end before it, by the model's cost at the calibrated cycles per instruction.
+        // The work waits for the next call; after POS_EKF_DEADLINE_SKIPS calls that ran nothing for it, an item runs anyway
+        if (e->deadlineCycles && !(spent == 0 && e->deadlineSkips >= POS_EKF_DEADLINE_SKIPS) &&
+            (uint32_t)(POS_EKF_CYCLES() - e->t0Cycles) + ((cost * POS_EKF_CYCLES_PER_INSTR_X4) >> 2) > e->deadlineCycles) {
+            e->deadlineCuts++;
+            e->deadlineSkips = (uint8_t)(spent == 0 ? e->deadlineSkips + 1 : e->deadlineSkips);
+            break;
+        }
+#endif
         POS_EKF_ITEM_BEGIN(item);
         runItem(e, item);
         POS_EKF_ITEM_END(item);
+        e->deadlineSkips = 0;
         e->credit -= cost;
         spent += cost;
         e->lastItems |= 1u << item;

@@ -58,6 +58,12 @@ PG_RESET_TEMPLATE(posEkfConfig_t, posEkfConfig,
     .s = POS_EKF_SCALED_DEFAULTS,
 );
 
+// the call's deadline: no work item is started that the model (cycles per instruction in pos_ekf_core.h) says would end later
+// than this many us after the task's start; the rest of the work waits for the next call
+#ifndef POS_EKF_DEADLINE_US
+#define POS_EKF_DEADLINE_US     24
+#endif
+
 static posEkfLink_t link;
 static bool active;
 static float gyroSum[3];
@@ -185,6 +191,7 @@ EKF_FAST_CODE void posEkfTask(timeUs_t currentTimeUs)
     if (!active) {
         return;
     }
+    const uint32_t taskT0 = getCycleCounter();
 #ifdef USE_POS_EKF_PROF
     const uint32_t profT0 = getCycleCounter();
     posEkfProfT0 = profT0;
@@ -218,7 +225,8 @@ EKF_FAST_CODE void posEkfTask(timeUs_t currentTimeUs)
     // Betaflight's attitude anchors the EKF's tilt weakly (5 deg, reset at 15 deg): its earth-up in the body, rMat's third
     // row, while the quad is upright (and the attitude established)
     posEkfLinkIn_t in = { .dt = dt, .nowUs = currentTimeUs, .rpm = rpm, .armed = ARMING_FLAG(ARMED), .upValid = isUpright(),
-                          .upBody = { rMat[2][0], rMat[2][1], rMat[2][2] } };
+                          .upBody = { rMat[2][0], rMat[2][1], rMat[2][2] }, .t0Cycles = taskT0,
+                          .deadlineCycles = POS_EKF_DEADLINE_US * (SystemCoreClock / 1000000) };
     float w[3], f[3];
     posEkfFromBetaflight(gyroLast, accLast, w, f);
     for (int i = 0; i < 3; i++) {

@@ -2343,14 +2343,17 @@ static void testCallCost(void)
         costOut_t o;
         costRun(&scn[i], &o);
         const double ratio = o.maxCost / o.avgCost;
-        if (scn[i].dtMean <= 0.0013) {
+        if (scn[i].dtMean <= POS_EKF_REF_DT) {
             worst = o.maxCost > worst ? o.maxCost : worst;
             worstRatio = ratio > worstRatio ? ratio : worstRatio;
         }
         printf("   %-66s: call cost max %5u avg %6.0f min %u instr (max/avg %.2f), %d of %d fixes completed, %d dropped, hold %.3f m\n",
                scn[i].name, o.maxCost, o.avgCost, o.minCost, ratio, o.completed, o.queued + o.dropped, o.dropped, o.holdErr);
         CHECK(o.over == 0, "%s: %d calls above the bound (max %u)", scn[i].name, o.over, o.maxCost);
-        CHECK(scn[i].dtMean > 0.0013 || o.maxCost <= POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET, "%s: max %u at the default rate", scn[i].name, o.maxCost);
+        // the bound of a task at 800 Hz and faster: the nominal step and the budget, 1.8k modelled instructions (2.2k with the link,
+        // the 3.7k of before); at 700 Hz (the rate the board achieves of 1 kHz) the budget is that of its period, 1.17 times
+        CHECK(scn[i].dtMean > POS_EKF_REF_DT || o.maxCost <= POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET, "%s: max %u at the default rate", scn[i].name, o.maxCost);
+        CHECK(scn[i].dtMean > 0.00145 || o.maxCost <= POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET * 1.32, "%s: max %u above 690 Hz", scn[i].name, o.maxCost);
         // (a task slower than the default rate gets its budget in proportion to its period: its calls are bigger, not
         // more even)
         CHECK(ratio <= 2.0 || scn[i].dtMean > 0.0025, "%s: the worst call is %.2f times the average", scn[i].name, ratio);
@@ -2359,6 +2362,7 @@ static void testCallCost(void)
         CHECK(o.holdErr < 0.06 || scn[i].mode != 0, "%s: hold error %g m", scn[i].name, o.holdErr);
     }
     printf("12 call cost: worst call %u instr at the default rate (bound %u), worst max/avg %.2f\n", worst, POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET, worstRatio);
+    CHECK(worst <= 1800 && POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET <= 1800 && worstRatio <= 2.0, "the call bound grew: worst %u, bound %u, max/avg %.2f", worst, POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET, worstRatio);
 }
 
 /* ---------------------------------------------------------------- main */

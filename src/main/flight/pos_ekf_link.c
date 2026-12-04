@@ -385,6 +385,8 @@ EKF_FAST_CODE void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *
     }
     u->rpm = in->rpm;
     u->upValid = in->upValid;
+    u->t0Cycles = in->t0Cycles;
+    u->deadlineCycles = in->deadlineCycles;
     for (int i = 0; i < 3; i++) {
         u->upBody[i] = in->upBody[i];
     }
