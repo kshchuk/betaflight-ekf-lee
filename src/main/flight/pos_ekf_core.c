@@ -51,6 +51,13 @@
 #define POS_EKF_CYCLES()    getCycleCounter()
 #endif
 
+// the profile build's counters do not fit the CCM code region together with everything else: the cold per-fix clamp stays in the flash there
+#ifdef USE_POS_EKF_PROF
+#define EKF_PROF_SPILL
+#else
+#define EKF_PROF_SPILL      EKF_FAST_CODE
+#endif
+
 // (the qemu bench times every item through these)
 #ifndef POS_EKF_ITEM_BEGIN
 #define POS_EKF_ITEM_BEGIN(item)    ((void)0)
@@ -1712,7 +1719,7 @@ static inline float clampApplied(float *applied, float d, float lim)
     return out;
 }
 
-static EKF_FAST_CODE void clampFix(const posEkfParams_t *prm, posEkfFixSlot_t *f, float dx[POS_EKF_N], bool noDp)
+static EKF_PROF_SPILL void clampFix(const posEkfParams_t *prm, posEkfFixSlot_t *f, float dx[POS_EKF_N], bool noDp)
 {
     for (int i = 0; i < 3; i++) {
         if (!noDp && dx[IP + i] != 0.0f && prm->dpFixMax > 0.0f) {

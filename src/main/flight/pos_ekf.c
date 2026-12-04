@@ -35,6 +35,7 @@
 #include "common/maths.h"
 #include "common/utils.h"
 #include "drivers/dshot.h"
+#include "drivers/system.h"
 #include "drivers/time.h"
 #include "fc/runtime_config.h"
 #include "flight/alt_loop.h"
@@ -77,6 +78,7 @@ posEkfProfSlot_t posEkfProf[POS_EKF_PROF_N];
 uint32_t posEkfProfHist[POS_EKF_PROF_HIST_N];
 uint16_t posEkfProfWorstItems;
 uint32_t posEkfProfWorstCost;
+uint32_t posEkfProfCuts, posEkfProfStale;
 uint32_t posEkfProfT0;
 bool posEkfProfInItem;
 
@@ -118,6 +120,8 @@ static EKF_FAST_CODE void profTaskEnd(uint32_t t0, const posEkf_t *e)
 {
     const uint32_t now = getCycleCounter();
     posEkfProfAdd(POS_EKF_PROF_LINK_POST, now - posEkfProfT0);
+    posEkfProfCuts = e->deadlineCuts;
+    posEkfProfStale = e->staleFixes;
     const uint32_t d = now - t0;
     const bool worst = d > posEkfProf[POS_EKF_PROF_TASK].max;
     posEkfProfAdd(POS_EKF_PROF_TASK, d);

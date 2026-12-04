@@ -64,6 +64,7 @@ extern posEkfProfSlot_t posEkfProf[POS_EKF_PROF_N];
 extern uint32_t posEkfProfHist[POS_EKF_PROF_HIST_N];                // TASK: <20, 20-30, 30-40, 40-50, 50-75, 75-100, 100-150, >=150 us
 extern uint16_t posEkfProfWorstItems;                               // the worst TASK call: e->lastItems, e->lastCost
 extern uint32_t posEkfProfWorstCost;
+extern uint32_t posEkfProfCuts, posEkfProfStale;                    // the EKF's deadlineCuts and staleFixes counters (since boot)
 extern uint32_t posEkfProfT0;                                       // cycle counter at the start of the task / after posEkfPredict
 extern bool posEkfProfInItem;                                       // inside the item loop
 void posEkfProfReset(void);

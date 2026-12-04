@@ -4891,6 +4891,7 @@ static void cliEkfProf(const char *cmdName, char *cmdline)
                   (unsigned)posEkfProfHist[3], (unsigned)posEkfProfHist[4], (unsigned)posEkfProfHist[5],
                   (unsigned)posEkfProfHist[6], (unsigned)posEkfProfHist[7]);
     cliPrintLinef("worst items 0x%04x cost %u", (unsigned)posEkfProfWorstItems, (unsigned)posEkfProfWorstCost);
+    cliPrintLinef("deadline cuts %u, stale fixes %u", (unsigned)posEkfProfCuts, (unsigned)posEkfProfStale);
 }
 #endif
 
