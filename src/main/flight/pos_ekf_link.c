@@ -234,7 +234,7 @@ static void syncWrites(posEkfLink_t *l)
         varB[2] = z->P[2][2];
     }
     if (varV[2] > 0.0f || varB[2] > 0.0f) {
-        posEkfInflate(&l->ekf, varV, varB);
+        posEkfInflate(&l->ekf, varV, varB, l->ekf.z.lastFixDelay);
         l->writes++;
     }
     l->mir.zx[0] = z->x[0];

@@ -51,11 +51,6 @@
 #include "flight/pos_ekf_core.h"
 #include "flight/pos_loop_core.h"
 
-// owner-side write-backs, in the section at the end of pos_ekf_core.c: the present state moves by dz, dvz (and the up-bias
-// (R ba)_z by dbUp); variance floors for the world velocity error and for the bias error seen along each world axis
-void posEkfSetVertical(posEkf_t *e, float dz, float dvz, float dbUp);
-void posEkfInflate(posEkf_t *e, const float varV[3], const float varBaWorld[3]);
-
 // The firmware's settings of the EKF, scaled integers (pos_ekf_*): the units are in the comments. Parameters not listed
 // keep the core's defaults. POS_EKF_SCALED_DEFAULTS is the one list of defaults (the settings' reset values), and a host
 // test holds it to posEkfParamsDefaults().

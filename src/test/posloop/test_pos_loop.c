@@ -217,6 +217,8 @@ typedef struct simLog_s {
     float zMin, zMax, thrMin, thrMax; int zCross; double sz, szz;
     float zTrueMax, zTrueMin, xyAway;   // SC_FAULT, after the fault: the true height's range, the farthest from the setpoint
     uint8_t altFs, guard, posMode, altState;
+    float tLift, tFly, zErrMax;         // SC_TAKEOFF: the true height passing 2 cm, the state reaching FLY (both s from the command), the
+                                        // largest height error of the estimate after the lift-off (-1: never)
     // the estimator against the truth (vision frame), t > 4 s: sums of squares (x, y, z; vx, vy, vz; tilt; yaw) and n
     double estE2[8]; int estN;
 } simLog_t;
@@ -253,9 +255,19 @@ typedef struct plant_s {
     float T;            // s, hold scenario length
     float stampErr;     // s: the fixes' capture stamps this much later than the true capture (a clock error)
     float kxz, kvz, kiz, fixSigma, thrExpo;     // firmware overrides when > 0 (exploration)
+    // the HIL board's conditions (all 0 = off): loop period, EKF task rate and its period jitter, fix rate and the
+    // age jitter, vision loss above a climb rate (+ how long it stays lost), the take-off height, the firmware's hover
+    float loopDt, ekfHz, ekfJit, fixHz, fixLatJit, visLossVz, visLossHold, tkoZ, fwHover;
 } plant_t;
-static const plant_t PLANT_IDEAL = { 1.0f, 0.42f, 0.03f, 0.0f, 0.0f, 0.31f, 0.0f, 0.0f, 0.1f, 0.01f, 16.0f, 0.0f, 0, 0, 0, 0, 0 };
-static const plant_t PLANT_REAL = { 1.3f, 0.35f, 0.04f, 0.025f, 7.2f, 0.29f, 7.2f, 1.0f, 0.19f, 0.01f, 30.0f, 0.0f, 0, 0, 0, 0, 0 };
+static const plant_t PLANT_IDEAL = { 1.0f, 0.42f, 0.03f, 0.0f, 0.0f, 0.31f, 0.0f, 0.0f, 0.1f, 0.01f, 16.0f, 0.0f, 0, 0, 0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const plant_t PLANT_REAL = { 1.3f, 0.35f, 0.04f, 0.025f, 7.2f, 0.29f, 7.2f, 1.0f, 0.19f, 0.01f, 30.0f, 0.0f, 0, 0, 0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+// the HIL board (G473 running src/main/hil's SIH model, 20261203): thrust ~ n^2 with n = throttle * vcell / vRef (so ~
+// (thr / hover)^2), the rotor 20 ms (+ 4 ms of the mixer and the DShot frame), the accelerometer's throttle offset the same
+// 7.2 m/s^2 per unit over 0.29 that the firmware corrects, a quiet sensor; the alt/pos loops at 483 Hz, the EKF task at
+// 194 Hz (+- 40 % period jitter), vision at 30 Hz 50-80 ms old, lost while the climb is above 1.5 m/s and back 1 s after
+// it, an auto take-off to 0.24 m; the true hover (0.37 here, the Mac's true_hover) against the firmware's 0.40 guess
+static const plant_t PLANT_HIL = { 2.0f, 0.31f, 0.02f, 0.004f, 7.2f, 0.29f, 7.2f, 0.05f, 0.17f, 0.005f, 12.0f, 0.0f, 0, 0, 0, 0, 0,
+                                   1.0f / 483.0f, 194.0f, 0.4f, 30.0f, 0.03f, 1.5f, 1.0f, 0.24f, 0.40f };
 static plant_t plant;
 
 static void rotate(float R[3][3], const float w[3], float dt)
@@ -287,7 +299,7 @@ enum { SC_HOLD, SC_STEP, SC_YAW, SC_VISLOSS, SC_CMDLOSS, SC_STALL, SC_BLIND, SC_
 
 static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
 {
-    const float dt = 0.002f;
+    const float dt = plant.loopDt > 0.0f ? plant.loopDt : 0.002f;
     unsigned seed = 11 + scenario + (getenv("POS_SEED") ? (unsigned)atoi(getenv("POS_SEED")) * 7919u : 0u);
     sim_t s;
     memset(&s, 0, sizeof(s));
@@ -305,6 +317,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     ap.ceiling = 2.21f;
     if (plant.fixSigma > 0) ap.fixSigma = plant.fixSigma;
     if (plant.thrExpo > 0) ap.thrExpo = plant.thrExpo;
+    if (plant.fwHover > 0) ap.hoverInit = plant.fwHover;
     static altLoopCore_t alt;
     altLoopCoreInit(&alt, &ap);
     posLoopParams_t pp;
@@ -376,13 +389,21 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     for (int i = 0; i < 128; i++) {
         thrQ[i] = plant.hover;
     }
+    unsigned seedJ = 424242u + (unsigned)scenario + (getenv("POS_SEED") ? (unsigned)atoi(getenv("POS_SEED")) * 15485863u : 0u);
+    float lastFixZ = 0.0f;
+    float nextFixT = 0.0f, lastDue = 0.0f, visBlockUntil = -1.0f;
+#ifdef TEST_EKF
+    float ekfNext = 0.0f;
+#endif
+    const float tkoZ = plant.tkoZ > 0.0f ? plant.tkoZ : 0.5f;
+    const bool tko = scenario == SC_TAKEOFF;
     log->zMin = log->thrMin = 1e9f;
     log->zMax = log->thrMax = -1e9f;
     float zPrevSign = 0.0f;
     int landed = 0;
     for (int n = 0; n * dt < T; n++) {
         const float t = n * dt;
-        const uint32_t now = 1000000u + (uint32_t)(n * 2000);
+        const uint32_t now = plant.loopDt > 0.0f ? 1000000u + (uint32_t)((double)n * dt * 1e6) : 1000000u + (uint32_t)(n * 2000);
         // ---- host
         bool linkOn = !(scenario == SC_CMDLOSS && t > 10.0f) && !(scenario == SC_STALL && t >= 10.0f && t < 10.4f);
         bool visOn = !((scenario == SC_VISLOSS || scenario == SC_BLIND) && t > 10.0f) &&
@@ -395,7 +416,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
             sp.p[0] = 0.5f;
         }
         if (scenario == SC_TAKEOFF && t > 2.0f) {
-            sp.p[2] = 0.5f;
+            sp.p[2] = tkoZ;
         }
         if (scenario == SC_FAULT && simFault.kind == F_HIGH && t >= simFault.t0) {
             sp.p[2] = simFault.amp;     // a host asking for more than the room has (no fence set)
@@ -410,11 +431,28 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
             posLoopCoreCommand(&pc, engaged, false, &sp, now);
             altLoopCoreCommand(&alt, engaged, false, sp.p[2], sp.v[2], now);
         }
-        if (n % 17 == 0) {                  // ~30 Hz vision, 100 ms late, 1 cm and 1 deg noise
+        if (plant.visLossVz > 0.0f && fabsf(s.v[2]) > plant.visLossVz) {
+            visBlockUntil = t + plant.visLossHold;      // the camera loses the map in a fast climb, and finds it again later
+        }
+        bool fixNow = n % 17 == 0;
+        if (plant.fixHz > 0.0f) {
+            fixNow = t >= nextFixT;
+            if (fixNow) {
+                nextFixT += 1.0f / plant.fixHz;
+            }
+            visOn = visOn && t >= visBlockUntil;
+        }
+        if (fixNow) {                       // ~30 Hz vision, 100 ms late, 1 cm and 1 deg noise
             const float vx = co * s.p[0] - so * s.p[1], vy = so * s.p[0] + co * s.p[1];
             const float yawW = atan2f(s.R[1][0], s.R[0][0]);
             if (npend < 64 && visOn) {
-                pend[npend][0] = t + plant.fixLatency;
+                float due = t + plant.fixLatency;
+                if (plant.fixLatJit > 0.0f) {
+                    due += plant.fixLatJit * (2.0f * urand(&seedJ) - 1.0f);
+                    due = fmaxf(due, lastDue + 1e-4f);      // in order, as the host sends them
+                    lastDue = due;
+                }
+                pend[npend][0] = due;
                 pend[npend][1] = vx + plant.fixNoise * nrand(&seed);
                 pend[npend][2] = vy + plant.fixNoise * nrand(&seed);
                 pend[npend][3] = s.p[2] + plant.fixNoise * nrand(&seed);
@@ -462,6 +500,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         for (int i = 0; i < npend; i++) {
             if (pend[i][0] <= t) {
                 const float pos[3] = { pend[i][1], pend[i][2], pend[i][3] };
+                lastFixZ = pos[2];
                 if (linkOn) {
                     posLoopCoreFix(&pc, &alt, pos, true, pend[i][4], pendCap[i], 0.0f, now);
                 }
@@ -491,7 +530,14 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
         // the blind estimate's velocity runs off (an attitude error after the brake): 0.6 m/s by the time the fixes return
         const float accBias = scenario == SC_REACQ && t > 11.7f && t < 12.0f ? 2.0f : 0.0f;
 #ifdef TEST_EKF
-        if (ekfMode && eN >= ekfEvery) {
+        bool ekfDue = eN >= ekfEvery;
+        if (plant.ekfHz > 0.0f) {       // a task at its own rate with a jittery period (the board's 194 Hz), not every n-th step
+            ekfDue = eN > 0 && t >= ekfNext;
+        }
+        if (ekfMode && ekfDue) {
+            if (plant.ekfHz > 0.0f) {
+                ekfNext = t + (1.0f + plant.ekfJit * (2.0f * urand(&seedJ) - 1.0f)) / plant.ekfHz;
+            }
             posEkfLinkIn_t in = { .dt = eN * dt, .nowUs = now, .armed = true, .upValid = true,
                                   .upBody = { Rfc[2][0], Rfc[2][1], Rfc[2][2] } };
             for (int a = 0; a < 3; a++) {
@@ -588,6 +634,15 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
                 log->maxE = t - 2.0f;
             }
             log->zTrueMax = fmaxf(log->zTrueMax, s.p[2]);
+            if (log->tLift == 0.0f && s.p[2] > 0.02f) {
+                log->tLift = t - 2.0f;
+            }
+            if (log->tFly == 0.0f && alt.state == ALT_STATE_FLY) {
+                log->tFly = t - 2.0f;
+            }
+            if (log->tLift != 0.0f && t - 2.0f < log->tLift + 3.0f) {
+                log->zErrMax = fmaxf(log->zErrMax, fabsf(alt.est.x[0] - s.p[2]));
+            }
             log->xyAway = fmaxf(log->xyAway, sqrtf((vx - sp.p[0]) * (vx - sp.p[0]) + (vy - sp.p[1]) * (vy - sp.p[1])));
             if (t > 7.0f) {
                 log->zTrueMin = log->n ? fminf(log->zTrueMin, s.p[2]) : s.p[2];
@@ -669,6 +724,23 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
             log->estN++;
         }
 #endif
+        if (tko && verbose && getenv("POS_TKO_TRACE") && t > 1.9f && t < 1.9f + atof(getenv("POS_TKO_TRACE")) &&
+            n % (int)(0.02f / dt + 0.5f) == 0) {
+            // every 20 ms: the take-off's state, the thrust, the truth, the estimate and its covariance, the last fix, the
+            // lift-off evidence (fixAbove, the accelerometer's zFree / vzFree) and what freezes the zero-velocity update's bias
+            const bool keep = alt.state == ALT_STATE_TAKEOFF && alt.thrOut > alt.p.zuptBiasFrac * alt.hover.thr;
+            printf("%5.2f st %d thr %.3f hov %.3f | true z %6.3f vz %5.2f | est z %6.3f vz %5.2f ba %5.2f sP %.3f %.3f | fix z %6.3f "
+                   "inn %6.3f fus %3u rej %2u | fa %d keep %d accC %5.2f zF %6.3f vzF %5.2f",
+                   t - 2.0f, alt.state, alt.thrOut, alt.hover.thr, s.p[2], s.v[2], alt.est.x[0], alt.est.x[1], alt.est.x[2],
+                   sqrtf(fmaxf(0.0f, alt.est.P[0][0])), sqrtf(fmaxf(0.0f, alt.est.P[1][1])), lastFixZ, alt.est.lastInnov,
+                   alt.est.fused, alt.est.rejected, alt.fixAbove, keep, alt.accCorr, alt.zFree, alt.vzFree);
+#ifdef TEST_EKF
+            if (ekfMode) {
+                printf(" | ekf gnd %d zupt %u", (int)(alt.state == ALT_STATE_GROUND || alt.state == ALT_STATE_TAKEOFF), ekfLink.ekf.gndNext);
+            }
+#endif
+            printf("\n");
+        }
         holdX = vx; holdY = vy;
         (void)tAngle;
         if (verbose && (n % 500 == 0 || (getenv("POS_FINE") && t > atof(getenv("POS_FINE")) && t < atof(getenv("POS_FINE")) + 1.2f && n % 25 == 0))) {
@@ -700,6 +772,10 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     (void)holdX; (void)holdY;
     if (scenario == SC_REACQ) {
         log->maxTilt = maxTiltReacq;
+    }
+    if (tko && verbose) {
+        printf("take-off: highest %.3f m, lift-off (true z > 2 cm) at +%.2f s, FLY at +%.2f s, largest height error %.3f m, state %d\n",
+               log->zTrueMax, log->tLift, log->tFly, log->zErrMax, alt.state);
     }
     log->altFs = alt.failsafe;
     log->guard = alt.guard;
@@ -864,6 +940,76 @@ static void testTakeoff(void)
     plant = PLANT_IDEAL;
 }
 #endif
+
+// The HIL take-off of 20261203_hil_ekfab_ekfab7b730_EKF_hold1 (src/main/hil's SIH model on the G473, pos_loop_est = EKF). The
+// true hover is below the firmware's 0.40 guess (0.31 in thrust units here: the board showed 0.4 m/s climb at 0.36 thrust, 0.19 s
+// after the lift-off), so the quad leaves the floor under the ramp's fast part, below the 0.9 x guess at which the
+// zero-velocity update leaves the bias alone, and climbs at ~3 m/s^2 before anything sees it: the camera is 0.14-0.20 s late
+// (the board's fix_delay 0.15-0.24 s), the EKF task runs at 194 Hz, and the vision is lost above 1.5 m/s of climb until 1 s
+// after it. The EKF kept its height at 0.05 m while the quad flew into the ceiling (2.48 m); the KF followed the fixes.
+static bool hilTakeoffOk(const simLog_t *L)
+{
+    return L->altFs == 0 && L->altState == ALT_STATE_FLY && L->zTrueMax < 1.0f && L->zErrMax < 0.5f && L->tFly > 0.0f &&
+           L->tFly - L->tLift < 0.6f;
+}
+
+// n seeds of the HIL take-off at the true hover and EKF rate (0: the plant's); the worst of each metric
+static int hilTakeoffRuns(float hover, float ekfHz, int n, float *zMax, float *zErr, float *delay)
+{
+    int bad = 0;
+    *zMax = *zErr = *delay = 0.0f;
+    for (int k = 0; k < n; k++) {
+        char b[16];
+        snprintf(b, sizeof(b), "%d", k);
+        setenv("POS_SEED", b, 1);
+        plant = PLANT_HIL;
+        plant.hover = hover;
+        if (ekfHz > 0.0f) {
+            plant.ekfHz = ekfHz;
+        }
+        simLog_t L;
+        simRun(POS_ATT_RATE, SC_TAKEOFF, &L, false);
+        bad += hilTakeoffOk(&L) ? 0 : 1;
+        *zMax = fmaxf(*zMax, L.zTrueMax);
+        *zErr = fmaxf(*zErr, L.zErrMax);
+        *delay = fmaxf(*delay, L.tFly > 0.0f ? L.tFly - L.tLift : 9.0f);
+    }
+    unsetenv("POS_SEED");
+    plant = PLANT_IDEAL;
+    return bad;
+}
+
+static void testTakeoffHil(void)
+{
+#ifdef TEST_EKF
+    const char *const who = ekfMode ? "EKF" : "KF";
+#else
+    const char *const who = "KF";
+#endif
+    float zMax, zErr, delay;
+    int bad = hilTakeoffRuns(0.31f, 0.0f, 8, &zMax, &zErr, &delay);
+    printf("HIL take-off (true hover 0.31, guess 0.40, fixes 0.17 s old, EKF task 194 Hz), %s, 8 seeds: highest %.3f m, height error %.3f m, "
+           "lift-off to FLY %.2f s, %d failed\n", who, zMax, zErr, delay, bad);
+    CHECK(bad == 0, "HIL take-off below the hover guess: the estimate follows the vision, the lift-off is seen, no fly-away");
+    bad = 0;
+    for (int i = 0; i < 4; i++) {
+        static const float H[4] = { 0.33f, 0.37f, 0.42f, 0.47f };
+        bad += hilTakeoffRuns(H[i], 0.0f, 2, &zMax, &zErr, &delay);
+        printf("   true hover %.2f: highest %.3f m, height error %.3f m, lift-off to FLY %.2f s\n", H[i], zMax, zErr, delay);
+    }
+    CHECK(bad == 0, "HIL take-off with the true hover 0.33 to 0.47 against the 0.40 guess");
+#ifdef TEST_EKF
+    if (ekfMode) {
+        bad = 0;
+        for (int i = 0; i < 3; i++) {
+            static const float F[3] = { 150.0f, 194.0f, 250.0f };
+            bad += hilTakeoffRuns(0.31f, F[i], 4, &zMax, &zErr, &delay);
+            printf("   EKF task %.0f Hz: highest %.3f m, height error %.3f m, lift-off to FLY %.2f s\n", F[i], zMax, zErr, delay);
+        }
+        CHECK(bad == 0, "HIL take-off with the EKF task at 150, 194 and 250 Hz");
+    }
+#endif
+}
 
 static void holdSummary(const char *name, posLoopAtt_e att)
 {
@@ -1155,6 +1301,41 @@ static void testEkfCompare(void)
 
 #endif // TEST_EKF
 
+// -p / -t: name=value pairs overriding the plant (expo hover tau delay acck knee fwacck accnoise lat fixnoise T stamp kxz kvz kiz fsig
+// texpo att; the board's conditions: loopdt ekfhz ekfjit fixhz latjit visloss visholdoff tkoz fwhover)
+static void plantSet(const char *kv, int *att)
+{
+    char k[32]; float v;
+    if (sscanf(kv, "%31[^=]=%f", k, &v) != 2) return;
+    if (!strcmp(k, "expo")) plant.expo = v;
+    else if (!strcmp(k, "hover")) plant.hover = v;
+    else if (!strcmp(k, "tau")) plant.motorTau = v;
+    else if (!strcmp(k, "delay")) plant.motorDelay = v;
+    else if (!strcmp(k, "acck")) plant.accK = v;
+    else if (!strcmp(k, "knee")) plant.accKnee = v;
+    else if (!strcmp(k, "fwacck")) plant.fwAccK = v;
+    else if (!strcmp(k, "accnoise")) plant.accNoise = v;
+    else if (!strcmp(k, "lat")) plant.fixLatency = v;
+    else if (!strcmp(k, "fixnoise")) plant.fixNoise = v;
+    else if (!strcmp(k, "T")) plant.T = v;
+    else if (!strcmp(k, "stamp")) plant.stampErr = v;
+    else if (!strcmp(k, "kxz")) plant.kxz = v;
+    else if (!strcmp(k, "kvz")) plant.kvz = v;
+    else if (!strcmp(k, "kiz")) plant.kiz = v;
+    else if (!strcmp(k, "fsig")) plant.fixSigma = v;
+    else if (!strcmp(k, "texpo")) plant.thrExpo = v;
+    else if (!strcmp(k, "att")) *att = (int)v;
+    else if (!strcmp(k, "loopdt")) plant.loopDt = v;
+    else if (!strcmp(k, "ekfhz")) plant.ekfHz = v;
+    else if (!strcmp(k, "ekfjit")) plant.ekfJit = v;
+    else if (!strcmp(k, "fixhz")) plant.fixHz = v;
+    else if (!strcmp(k, "latjit")) plant.fixLatJit = v;
+    else if (!strcmp(k, "visloss")) plant.visLossVz = v;
+    else if (!strcmp(k, "visholdoff")) plant.visLossHold = v;
+    else if (!strcmp(k, "tkoz")) plant.tkoZ = v;
+    else if (!strcmp(k, "fwhover")) plant.fwHover = v;
+}
+
 int main(int argc, char **argv)
 {
     plant = PLANT_IDEAL;
@@ -1172,28 +1353,23 @@ int main(int argc, char **argv)
             a = 3;
         }
         for (; a < argc; a++) {
-            char k[32]; float v;
-            if (sscanf(argv[a], "%31[^=]=%f", k, &v) != 2) continue;
-            if (!strcmp(k, "expo")) plant.expo = v;
-            else if (!strcmp(k, "hover")) plant.hover = v;
-            else if (!strcmp(k, "tau")) plant.motorTau = v;
-            else if (!strcmp(k, "delay")) plant.motorDelay = v;
-            else if (!strcmp(k, "acck")) plant.accK = v;
-            else if (!strcmp(k, "knee")) plant.accKnee = v;
-            else if (!strcmp(k, "fwacck")) plant.fwAccK = v;
-            else if (!strcmp(k, "accnoise")) plant.accNoise = v;
-            else if (!strcmp(k, "lat")) plant.fixLatency = v;
-            else if (!strcmp(k, "fixnoise")) plant.fixNoise = v;
-            else if (!strcmp(k, "T")) plant.T = v;
-            else if (!strcmp(k, "stamp")) plant.stampErr = v;
-            else if (!strcmp(k, "kxz")) plant.kxz = v;
-            else if (!strcmp(k, "kvz")) plant.kvz = v;
-            else if (!strcmp(k, "kiz")) plant.kiz = v;
-            else if (!strcmp(k, "fsig")) plant.fixSigma = v;
-            else if (!strcmp(k, "texpo")) plant.thrExpo = v;
-            else if (!strcmp(k, "att")) att = (int)v;
+            plantSet(argv[a], &att);
         }
         holdSummary("explore", (posLoopAtt_e)att);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "-t")) {    // -t [real|hil] name=value...: one verbose take-off (POS_EKF=1: the EKF; POS_TKO_TRACE=s: the fine trace)
+        int a = 2, att = 0;
+        plant = PLANT_REAL;
+        if (argc > 2 && (!strcmp(argv[2], "hil") || !strcmp(argv[2], "real"))) {
+            plant = !strcmp(argv[2], "hil") ? PLANT_HIL : PLANT_REAL;
+            a = 3;
+        }
+        for (; a < argc; a++) {
+            plantSet(argv[a], &att);
+        }
+        simLog_t L;
+        simRun(POS_ATT_RATE, SC_TAKEOFF, &L, true);
         return 0;
     }
     if (argc > 3 && !strcmp(argv[1], "-f")) {    // -f kind amp: one bad-fix run, verbose
@@ -1222,8 +1398,9 @@ int main(int argc, char **argv)
                 const bool ok = sc == SC_TAKEOFF ? (L.altFs == 0 && L.altState == ALT_STATE_FLY && L.zTrueMax < 0.75f)
                                                  : (L.altFs == 0 && L.maxE < 0.05f);
                 bad += ok ? 0 : 1;
-                printf("%s seed %2d: highest %.3f, 0.45 m after %.2f s, alt state %d failsafe 0x%02x guard %d %s\n", m ? "EKF" : "KF ", k,
-                       L.zTrueMax, L.maxE, L.altState, L.altFs, L.guard, ok ? "" : "FAIL");
+                printf("%s seed %2d: highest %.3f, 0.45 m after %.2f s, rms z error after 7 s %.4f m, alt state %d failsafe 0x%02x guard %d %s\n",
+                       m ? "EKF" : "KF ", k, L.zTrueMax, L.maxE, L.n ? sqrtf(L.sumE2[2] / L.n) : 9.0f, L.altState, L.altFs, L.guard,
+                       ok ? "" : "FAIL");
             }
             printf("%s: %d of %d failed\n", m ? "EKF" : "KF", bad, n);
         }
@@ -1256,11 +1433,13 @@ int main(int argc, char **argv)
     testClosedLoop();
     testRealAirframe();
     testBadFixes();
+    testTakeoffHil();
 #ifdef TEST_EKF
     testTakeoff();
     ekfMode = false;
     printf("take-off with the KF: ");
     testTakeoff();
+    testTakeoffHil();
     testEkfCompare();
 #endif
     printf("%d/%d checks passed\n", checks - failures, checks);
