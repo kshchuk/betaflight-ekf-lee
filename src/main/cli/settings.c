@@ -1865,7 +1865,7 @@ const clivalue_t valueTable[] = {
     { "pos_loop_reply_div", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, replyDiv) },
 // PG_POS_EKF_CONFIG: pos_loop_est and the error-state EKF's tunables (flight/pos_ekf_link.h has the units)
     { "pos_loop_est", VAR_UINT8 | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_POS_LOOP_EST }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, est) },
-    { "pos_ekf_rate_hz", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 500 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, rateHz) },
+    { "pos_ekf_rate_hz", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, rateHz) },
     { "pos_ekf_acc_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.accNoise) },
     { "pos_ekf_gyro_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.gyroNoise) },
     { "pos_ekf_acc_bias_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.accBiasNoise) },

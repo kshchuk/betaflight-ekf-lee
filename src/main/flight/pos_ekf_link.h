@@ -154,8 +154,6 @@ typedef struct posEkfLink_s {
 void posEkfLinkInit(posEkfLink_t *l, const posEkfParams_t *p, altLoopCore_t *alt, posLoopCore_t *pos);
 // One EKF period: the loops' writes, predict (with the ground and drag updates), mirror.
 void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in);
-// the cost model's estimate of the next step (instructions), for the scheduler's anticipated execution time
-uint32_t posEkfLinkNextCost(const posEkfLink_t *l);
 // The same as the loops see it: posEkfLinkInput() is what the step feeds the EKF.
 void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *in, posEkfInput_t *u);
 

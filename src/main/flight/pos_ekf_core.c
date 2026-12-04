@@ -447,11 +447,7 @@ static float capPsi(const posEkf_t *e, const cap_t *c)
 
 // ------------------------------------------------------------------------------------------------ scalar updates
 
-typedef struct {
-    uint8_t n;
-    uint8_t idx[9];
-    float val[9];
-} hRow_t;
+typedef ekfHRow_t hRow_t;
 
 static inline void hAdd(hRow_t *H, int idx, float v)
 {
@@ -472,6 +468,7 @@ static inline float hDot(const hRow_t *H, const float *x)
 
 // h = P H^T: P is symmetric, so H's rows of P are summed (contiguous)
 static void pFlush(posEkf_t *e);
+static void xyfFuse(posEkf_t *e);
 
 static inline void pHt(posEkf_t *e, const hRow_t *H, float h[POS_EKF_N])
 {
@@ -676,6 +673,16 @@ static void applyCorrection(posEkf_t *e, const float dx[POS_EKF_N])
         qToR(e->q, e->R);
     }
     histCorrect(e, dx + IP, dx + IV, c, dpsi);
+}
+
+// the state correction of a scalar / 2x2 update is an item of its own (the next one after the gain): its dx waits here
+static void corrDefer(posEkf_t *e, const float dx[POS_EKF_N])
+{
+    if (e->corrPend) {
+        applyCorrection(e, e->corrDx);
+    }
+    memcpy(e->corrDx, dx, sizeof(e->corrDx));
+    e->corrPend = true;
 }
 
 // turn the heading to psi + delta (about the world z axis); the heading's own uncertainty restarts
@@ -933,7 +940,7 @@ static void dragItem(posEkf_t *e)
                 dx[IBA + i] = clampf(dx[IBA + i], -prm->dbFixMax, prm->dbFixMax);
             }
         }
-        applyCorrection(e, dx);
+        corrDefer(e, dx);
     }
 }
 
@@ -1019,7 +1026,7 @@ static void tiltRefItem(posEkf_t *e)
     float dx[POS_EKF_N];
     zeroN(dx);
     fuse2(e, &H[0], h[0], &H[1], h[1], y, Rm, 0, dx);
-    applyCorrection(e, dx);
+    corrDefer(e, dx);
     e->tiltRefFused++;
 }
 
@@ -1099,7 +1106,7 @@ static void groundItem(posEkf_t *e)
     float dx[POS_EKF_N];
     zeroN(dx);
     if (scalarFuse(e, &H, y, R, gate2, freeze, dx, NULL)) {
-        applyCorrection(e, dx);
+        corrDefer(e, dx);
         e->pu.clamp = true;         // (the diagonal limits follow the deferred covariance update)
     }
 }
@@ -1518,7 +1525,42 @@ static void fixPosScalar(posEkf_t *e, posEkfFixSlot_t *f, int axis, const float 
     if (strict) {
         clampFix(&e->p, f, dx, impactOpen(e));
     }
-    applyCorrection(e, dx);
+    corrDefer(e, dx);
+}
+
+// the oldest fix has run a stage: on to the next one, or complete (when its covariance update and correction have run)
+static void fixStageDone(posEkf_t *e)
+{
+    posEkfFixSlot_t *f = &e->fq[e->fqHead];
+    fixAdvance(f, f->stage);
+    if (f->stage == FS_END) {
+        if (e->pu.n || e->corrPend) {
+            e->fixWait = true;      // complete when they have run (fixSettle)
+        } else {
+            fixFinish(e);
+        }
+    }
+}
+
+// the second half of the xy update: the 2x2 gain, the clamps and the counters; P and the correction follow as items
+static void xyfFuse(posEkf_t *e)
+{
+    posEkfFixSlot_t *f = &e->fq[e->fqHead];
+    posEkfChan_t *ch = &e->xy;
+    float dx[POS_EKF_N];
+    zeroN(dx);
+    e->xyfPend = false;
+    fuse2(e, &e->xyf.H[0], e->xyf.h[0], &e->xyf.H[1], e->xyf.h[1], e->xyf.y, e->xyf.Rd, 0, dx);
+    if (e->strict && e->p.gateVelXy > 0.0f) {
+        clampFix(&e->p, f, dx, impactOpen(e));
+    }
+    corrDefer(e, dx);
+    ch->rejectRun = 0;
+    ch->lastFixUs = f->arrivalUs;
+    ch->lastFixCapUs = f->captureUs;
+    ch->fused++;
+    f->mask |= POS_EKF_FIX_XY;
+    fixStageDone(e);
 }
 
 // one stage of the oldest queued fix (slot 0)
@@ -1559,7 +1601,7 @@ static void fixStage(posEkf_t *e)
     zeroN(dx);
                 fused = scalarFuse(e, &H, meas, Ry, sq(prm->fixGate), 0, dx, NULL);
                 if (fused) {
-                    applyCorrection(e, dx);
+                    corrDefer(e, dx);
                 }
             }
             if (fused) {
@@ -1597,29 +1639,19 @@ static void fixStage(posEkf_t *e)
         break;
     }
     case FS_XYF: {
-        // the gate said yes: both rows (P has moved on since), one update
-        posEkfChan_t *ch = &e->xy;
+        // the gate said yes: both rows (P has moved on since). The first half of the update: the rows and P H' (the
+        // second half, xyfFuse, runs next, before anything touches P)
         float pc[3];
         capPos(e, &c, pc);
-        hRow_t H[2];
-        float h[2][POS_EKF_N], dx[POS_EKF_N];
-        zeroN(dx);
         for (int i = 0; i < 2; i++) {
-            buildHpos(e, i, c.D, &H[i]);
-            pHt(e, &H[i], h[i]);
+            buildHpos(e, i, c.D, &e->xyf.H[i]);
+            pHt(e, &e->xyf.H[i], e->xyf.h[i]);
         }
-        const float y[2] = { f->pos[0] - pc[0], f->pos[1] - pc[1] };
-        fuse2(e, &H[0], h[0], &H[1], h[1], y, Rd, 0, dx);
-        if (e->strict && prm->gateVelXy > 0.0f) {
-            clampFix(prm, f, dx, impactOpen(e));
-        }
-        applyCorrection(e, dx);
-        ch->rejectRun = 0;
-        ch->lastFixUs = f->arrivalUs;
-        ch->lastFixCapUs = f->captureUs;
-        ch->fused++;
-        f->mask |= POS_EKF_FIX_XY;
-        break;
+        e->xyf.y[0] = f->pos[0] - pc[0];
+        e->xyf.y[1] = f->pos[1] - pc[1];
+        e->xyf.Rd = Rd;
+        e->xyfPend = true;
+        return;
     }
     case FS_Z: {
         posEkfChan_t *ch = &e->z;
@@ -1645,14 +1677,7 @@ static void fixStage(posEkf_t *e)
     default:
         break;
     }
-    fixAdvance(f, f->stage);
-    if (f->stage == FS_END) {
-        if (e->pu.n) {
-            e->fixWait = true;      // complete when its covariance update has run (fixSettle)
-        } else {
-            fixFinish(e);
-        }
-    }
+    fixStageDone(e);
 }
 
 bool posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool hasYaw, float yaw,
@@ -1749,6 +1774,13 @@ static void pFlush(posEkf_t *e)
     if (e->covPend) {
         covStage2(e);
     }
+    if (e->xyfPend) {
+        xyfFuse(e);
+    }
+    if (e->corrPend) {
+        applyCorrection(e, e->corrDx);
+        e->corrPend = false;
+    }
     if (e->pu.n) {
         pRun(e);
     }
@@ -1762,9 +1794,10 @@ void posEkfSyncCov(posEkf_t *e)
 // the cost model: instructions of an item, measured on a Cortex-M4F (qemu/bench_link.c, run_bench.sh); the first four are
 // the covariance work, the others the fix stages and the decimated updates (their covariance update is the item PU)
 static const uint16_t itemCost[POS_EKF_ITEM_N] = {
-    [POS_EKF_ITEM_COV1] = 1950, [POS_EKF_ITEM_COV2] = 1450, [POS_EKF_ITEM_PU] = 1500, [POS_EKF_ITEM_IMPACT] = 600,
-    [POS_EKF_ITEM_FLUSH] = 2100, [POS_EKF_ITEM_YAW] = 2300, [POS_EKF_ITEM_XYG] = 1800, [POS_EKF_ITEM_XYF] = 3300,
-    [POS_EKF_ITEM_Z] = 2750, [POS_EKF_ITEM_TILT] = 1700, [POS_EKF_ITEM_DRAG] = 2650, [POS_EKF_ITEM_GROUND] = 1500,
+    [POS_EKF_ITEM_COV1] = 2000, [POS_EKF_ITEM_COV2] = 1400, [POS_EKF_ITEM_PU] = 1550, [POS_EKF_ITEM_IMPACT] = 600,
+    [POS_EKF_ITEM_FLUSH] = 2200, [POS_EKF_ITEM_YAW] = 1500, [POS_EKF_ITEM_XYG] = 1900, [POS_EKF_ITEM_XYF] = 1400,
+    [POS_EKF_ITEM_Z] = 2150, [POS_EKF_ITEM_TILT] = 1100, [POS_EKF_ITEM_DRAG] = 2150, [POS_EKF_ITEM_GROUND] = 600,
+    [POS_EKF_ITEM_CORR] = 900, [POS_EKF_ITEM_XYF2] = 1100,
 };
 #define COST_PU2 2000          // the covariance update of a 2x2 measurement (xy fix, drag, anchor)
 
@@ -1776,7 +1809,7 @@ static uint32_t costOf(const posEkf_t *e, int item)
 // a fix that has run its last stage waits until its covariance update has run
 static void fixSettle(posEkf_t *e)
 {
-    if (e->fixWait && !e->pu.n) {
+    if (e->fixWait && !e->pu.n && !e->corrPend) {
         e->fixWait = false;
         fixFinish(e);
     }
@@ -1800,6 +1833,12 @@ static int nextItem(posEkf_t *e)
     const bool flushDue = e->histNew >= POS_EKF_HIST_FLUSH;
     if (e->covPend) {
         return POS_EKF_ITEM_COV2;
+    }
+    if (e->xyfPend) {
+        return POS_EKF_ITEM_XYF2;
+    }
+    if (e->corrPend) {
+        return POS_EKF_ITEM_CORR;
     }
     if (e->pu.n) {
         return POS_EKF_ITEM_PU;
@@ -1835,6 +1874,11 @@ static void runItem(posEkf_t *e, int item)
     case POS_EKF_ITEM_COV1: covStage1(e); break;
     case POS_EKF_ITEM_COV2: covStage2(e); break;
     case POS_EKF_ITEM_PU: pRun(e); break;
+    case POS_EKF_ITEM_CORR:
+        e->corrPend = false;
+        applyCorrection(e, e->corrDx);
+        break;
+    case POS_EKF_ITEM_XYF2: xyfFuse(e); break;
     case POS_EKF_ITEM_IMPACT: impactItem(e); break;
     case POS_EKF_ITEM_FLUSH: histFlush(e); break;
     case POS_EKF_ITEM_TILT: tiltRefItem(e); break;
@@ -1842,55 +1886,6 @@ static void runItem(posEkf_t *e, int item)
     case POS_EKF_ITEM_GROUND: groundItem(e); break;
     default: fixStage(e); break;
     }
-}
-
-// what the next call will cost at most (the scheduler's anticipated execution time): the nominal step and the items that
-// are due now or will be armed by the next step, packed as the call packs them
-uint32_t posEkfNextCost(const posEkf_t *e)
-{
-    uint32_t due = 0;
-    if (e->covPend) {
-        due += itemCost[POS_EKF_ITEM_COV2];
-    }
-    if (e->pu.n) {
-        due += costOf(e, POS_EKF_ITEM_PU);
-    }
-    if (e->blkDt + POS_EKF_STEP_DT * 0.75f >= POS_EKF_COV_DT) {
-        due += itemCost[POS_EKF_ITEM_COV1] + itemCost[POS_EKF_ITEM_COV2];
-    }
-    if (e->impactPend) {
-        due += itemCost[POS_EKF_ITEM_IMPACT];
-    }
-    if (e->histNew >= POS_EKF_HIST_FLUSH) {
-        due += itemCost[POS_EKF_ITEM_FLUSH];
-    }
-    for (int i = 0, k = e->fqHead; i < e->fqCount; i++, k = (k + 1) % POS_EKF_FIXQ) {
-        // the stages the slot has left, each with its covariance update (the xy fuse stage only when the gate said yes)
-        const posEkfFixSlot_t *f = &e->fq[k];
-        const bool xy = (f->chanMask & POS_EKF_FIX_XY) != 0;
-        if (f->stage <= FS_YAW && f->hasYaw) {
-            due += itemCost[POS_EKF_ITEM_YAW] + itemCost[POS_EKF_ITEM_PU];
-        }
-        if (f->stage <= FS_XYG && xy) {
-            due += itemCost[POS_EKF_ITEM_XYG];
-        }
-        if (xy && f->stage <= FS_XYF) {
-            due += itemCost[POS_EKF_ITEM_XYF] + COST_PU2;
-        }
-        if (f->stage <= FS_Z && (f->chanMask & POS_EKF_FIX_Z)) {
-            due += itemCost[POS_EKF_ITEM_Z] + itemCost[POS_EKF_ITEM_PU];
-        }
-    }
-    if (e->tiltPend) {
-        due += itemCost[POS_EKF_ITEM_TILT] + COST_PU2;
-    }
-    if (e->dragPend) {
-        due += itemCost[POS_EKF_ITEM_DRAG] + COST_PU2;
-    }
-    if (e->gndPend) {
-        due += itemCost[POS_EKF_ITEM_GROUND] + itemCost[POS_EKF_ITEM_PU];
-    }
-    return POS_EKF_PRED_COST + (due < POS_EKF_CALL_BUDGET ? due : POS_EKF_CALL_BUDGET);
 }
 
 void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
@@ -1993,11 +1988,12 @@ void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
             e->tiltPend = true;
         }
     }
-    // the work items, paid from a token bucket: POS_EKF_CALL_RATE per call, at most POS_EKF_CALL_BUDGET in it (the most any
-    // call spends; an item waits until the bucket holds its cost, none costs more than the bucket). A task whose period
-    // is longer than POS_EKF_SLOW_DT gets both in proportion (the work is by time, up to 3 times)
+    // the work items, paid from a token bucket: POS_EKF_CALL_RATE per call, at most POS_EKF_CALL_BANK in it, and a call
+    // spends at most POS_EKF_CALL_BUDGET (an item waits until it fits; none costs more). All three are for a task of period
+    // POS_EKF_REF_DT and grow in proportion to the period of a slower one (the work is by time, up to 16 times): a faster
+    // task keeps them (the largest item fits the budget), so its calls are no cheaper but it makes more of them
     e->dtAvg = e->steps == 1 ? dt : e->dtAvg + (dt - e->dtAvg) * 0.1f;
-    const float scale = clampf(e->dtAvg * (1.0f / POS_EKF_SLOW_DT), 1.0f, 3.0f);
+    const float scale = clampf(e->dtAvg * (1.0f / POS_EKF_REF_DT), 1.0f, 16.0f);
     const uint32_t cap = (uint32_t)(POS_EKF_CALL_BUDGET * scale);
     e->credit = minu(e->credit + (uint32_t)(POS_EKF_CALL_RATE * scale), (uint32_t)(POS_EKF_CALL_BANK * scale));
     uint32_t spent = 0;

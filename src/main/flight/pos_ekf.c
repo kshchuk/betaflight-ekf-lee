@@ -45,13 +45,12 @@
 #include "flight/pos_loop_core.h"
 #include "pg/pg.h"
 #include "pg/pg_ids.h"
-#include "scheduler/scheduler.h"
 
 PG_REGISTER_WITH_RESET_TEMPLATE(posEkfConfig_t, posEkfConfig, PG_POS_EKF_CONFIG, 0);
 
 PG_RESET_TEMPLATE(posEkfConfig_t, posEkfConfig,
     .est = POS_EKF_EST_KF,
-    .rateHz = 250,
+    .rateHz = 1000,
     .s = POS_EKF_SCALED_DEFAULTS,
 );
 
@@ -62,11 +61,6 @@ static float accSum[3];
 static uint16_t gyroCount, accCount;
 static float gyroLast[3], accLast[3];
 static timeUs_t lastTaskUs;
-// what one instruction of the EKF's cost model takes on this board, us (wait states, the gyro cycle's interrupts): learned
-// from the calls, so the scheduler is told how long the next call will take (as the RX and OSD tasks do) instead of
-// guessing it from the longest one it has seen
-static float usPerInstr = 0.010f;
-
 static void paramsFromConfig(posEkfParams_t *p)
 {
     posEkfParamsFromScaled(p, &posEkfConfig()->s);
@@ -158,11 +152,7 @@ void posEkfTask(timeUs_t currentTimeUs)
         in.dTheta[i] = w[i] * dt;
         in.dVel[i] = f[i] * dt;
     }
-    const timeUs_t stepStartUs = micros();
     posEkfLinkStep(&link, &in);
-    const float tookUs = (float)cmpTimeUs(micros(), stepStartUs);
-    usPerInstr += (constrainf(tookUs / (float)link.lastCost, 0.004f, 0.02f) - usPerInstr) * 0.01f;
-    schedulerSetNextStateTime(constrain(lrintf(usPerInstr * 1.1f * (float)posEkfLinkNextCost(&link)) + 2, 5, 250));
 
     const posEkf_t *e = &link.ekf;
     DEBUG_SET(DEBUG_POS_EKF, 0, lrintf(e->xy.lastInnov[0] * 1000.0f));

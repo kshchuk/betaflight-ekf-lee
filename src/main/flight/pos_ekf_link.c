@@ -351,11 +351,6 @@ void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in)
     mirror(l);
 }
 
-uint32_t posEkfLinkNextCost(const posEkfLink_t *l)
-{
-    return posEkfNextCost(&l->ekf) + POS_EKF_LINK_COST;
-}
-
 void posEkfLinkInit(posEkfLink_t *l, const posEkfParams_t *p, altLoopCore_t *alt, posLoopCore_t *pos)
 {
     memset(l, 0, sizeof(*l));
