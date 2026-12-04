@@ -1,5 +1,6 @@
 // Instruction counts of the position EKF core on a Cortex-M4F (QEMU, see run_bench.sh); the core is included to reach its statics.
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -61,7 +62,15 @@ static altLoopCore_t alt;
 static posLoopCore_t pc;
 static posEkfLink_t L;
 static uint32_t hist[40];          // histogram of per-call instr in 1k bins
-static uint32_t mN[4096], mSum[4096], mMax[4096];     // per set of items run in a call: calls, instructions
+// per set of items run in a call (a bit of lastItems each): calls, instructions; a small hash table
+#define MSLOTS 1024
+static struct { uint16_t key; bool used; uint32_t n, sum, max; } mTab[MSLOTS];
+static void mAdd(uint16_t key, uint32_t ins)
+{
+    unsigned i = (key * 2654435761u) >> 22;
+    while (mTab[i].used && mTab[i].key != key) i = (i + 1) % MSLOTS;
+    mTab[i].used = true; mTab[i].key = key; mTab[i].n++; mTab[i].sum += ins; if (ins > mTab[i].max) mTab[i].max = ins;
+}
 
 static void scenario(const char *name, float dtMean, float dtJit, float fixHz, float fixDelay, float fixDelayJit, int mode, int nSteps)
 {
@@ -124,7 +133,7 @@ static void scenario(const char *name, float dtMean, float dtJit, float fixHz, f
             const uint32_t ins = (uint32_t)((uint64_t)d * 1000 / ticksPerInstr100);
             sum += ins; n++; if (ins > mx) mx = ins; if (ins > 60000) over60++;
             hist[ins / 1000 < 39 ? ins / 1000 : 39]++;
-            { const unsigned m = L.ekf.lastItems & 4095; mN[m]++; mSum[m] += ins; if (ins > mMax[m]) mMax[m] = ins; }
+            mAdd(L.ekf.lastItems, ins);
             if (L.ekf.lastCost > mdl) mdl = L.ekf.lastCost;
         }
     }
@@ -133,9 +142,9 @@ static void scenario(const char *name, float dtMean, float dtJit, float fixHz, f
     for (int i = 0; i < 40; i++) if (hist[i]) { puts_(" "); putu(i); puts_(":"); putu(hist[i]); }
     puts_("\n   model max "); putu(mdl); puts_("\n");
 #ifdef MASKS
-    for (int m = 0; m < 4096; m++) if (mN[m] >= 3) { puts_("   M "); putu(m); puts_(" "); putu(mN[m]); puts_(" "); putu(mSum[m] / mN[m]); puts_(" "); putu(mMax[m]); puts_("\n"); }
+    for (int i = 0; i < MSLOTS; i++) if (mTab[i].used && mTab[i].n >= 3) { puts_("   M "); putu(mTab[i].key); puts_(" "); putu(mTab[i].n); puts_(" "); putu(mTab[i].sum / mTab[i].n); puts_(" "); putu(mTab[i].max); puts_("\n"); }
 #endif
-    for (int m = 0; m < 4096; m++) mN[m] = mSum[m] = mMax[m] = 0;
+    for (int i = 0; i < MSLOTS; i++) mTab[i].used = false, mTab[i].n = mTab[i].sum = mTab[i].max = 0;
 }
 
 int main(void)
@@ -145,12 +154,12 @@ int main(void)
     __asm__ volatile("mov r2, #1000\n1: nop\n nop\n nop\n nop\n nop\n nop\n nop\n nop\n subs r2, r2, #1\n bne 1b\n" ::: "r2", "cc");
     uint32_t cal1 = now();
     ticksPerInstr100 = dticks(cal0, cal1) * 1000 / 10000;
-    scenario("hover, 200 Hz task (jitter 30%), VO 30 Hz + yaw, fixes 0.03 s old", 0.005f, 0.3f, 30, 0.03f, 0.004f, 0, 4000);
-    scenario("hover, 200 Hz (jitter 30%), VO 30 Hz + yaw, fixes 0.24 s old", 0.005f, 0.3f, 30, 0.24f, 0.004f, 0, 4000);
+    scenario("hover, 1000 Hz task (jitter 30%), VO 30 Hz + yaw, fixes 0.03 s old", 0.001f, 0.3f, 30, 0.03f, 0.004f, 0, 16000);
+    scenario("hover, 1000 Hz (jitter 30%), VO 30 Hz + yaw, fixes 0.24 s old", 0.001f, 0.3f, 30, 0.24f, 0.004f, 0, 16000);
+    scenario("take-off sequence, 1000 Hz (jitter 30%), VO 30 Hz, 0.17 s old", 0.001f, 0.3f, 30, 0.17f, 0.004f, 1, 16000);
+    scenario("armed on the ground, 1000 Hz (jitter 30%), VO 30 Hz", 0.001f, 0.3f, 30, 0.17f, 0.004f, 2, 12000);
+    scenario("hover, 500 Hz (jitter 10%), VO 30 Hz + yaw, fixes 0.12 s old", 0.002f, 0.1f, 30, 0.12f, 0.004f, 0, 8000);
     scenario("hover, 250 Hz (jitter 10%), VO 30 Hz + yaw, fixes 0.08 s old", 0.004f, 0.1f, 30, 0.08f, 0.004f, 0, 4000);
-    scenario("take-off sequence, 200 Hz (jitter 30%), VO 30 Hz, 0.17 s old", 0.005f, 0.3f, 30, 0.17f, 0.004f, 1, 4000);
-    scenario("armed on the ground, 200 Hz (jitter 30%), VO 30 Hz", 0.005f, 0.3f, 30, 0.17f, 0.004f, 2, 3000);
-    scenario("hover, 200 Hz (jitter 60%), VO 50 Hz + yaw, 0.1 s old", 0.005f, 0.6f, 50, 0.1f, 0.004f, 0, 4000);
     puts_("done\n");
     for (;;) {}
 }
