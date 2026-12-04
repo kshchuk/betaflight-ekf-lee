@@ -186,22 +186,25 @@ EKF_FAST_CODE void posEkfTask(timeUs_t currentTimeUs)
                                 : 1.0f / posEkfRateHz();
     lastTaskUs = currentTimeUs;
     if (gyroCount) {
+        const float k = 1.0f / gyroCount;
         for (int i = 0; i < 3; i++) {
-            gyroLast[i] = gyroSum[i] / gyroCount;
+            gyroLast[i] = gyroSum[i] * k;
             gyroSum[i] = 0.0f;
         }
         gyroCount = 0;
     }
     if (accCount) {
+        const float k = 1.0f / accCount;
         for (int i = 0; i < 3; i++) {
-            accLast[i] = accSum[i] / accCount;
+            accLast[i] = accSum[i] * k;
             accSum[i] = 0.0f;
         }
         accCount = 0;
     }
+    // (the motor rpm only feeds the rpm-scaled drag law, dragScale 2)
     float rpm = 0.0f;
 #ifdef USE_DSHOT_TELEMETRY
-    if (isDshotTelemetryActive()) {
+    if (link.ekf.p.dragScale == 2 && isDshotTelemetryActive()) {
         rpm = getDshotRpmAverage();
     }
 #endif
@@ -218,14 +221,16 @@ EKF_FAST_CODE void posEkfTask(timeUs_t currentTimeUs)
     posEkfLinkStep(&link, &in);
 
     const posEkf_t *e = &link.ekf;
-    DEBUG_SET(DEBUG_POS_EKF, 0, lrintf(e->xy.lastInnov[0] * 1000.0f));
-    DEBUG_SET(DEBUG_POS_EKF, 1, lrintf(e->xy.lastInnov[1] * 1000.0f));
-    DEBUG_SET(DEBUG_POS_EKF, 2, lrintf(e->z.lastInnov[2] * 1000.0f));
-    DEBUG_SET(DEBUG_POS_EKF, 3, lrintf(e->xy.lastNis * 100.0f));
-    DEBUG_SET(DEBUG_POS_EKF, 4, lrintf(e->z.lastNis * 100.0f));
-    DEBUG_SET(DEBUG_POS_EKF, 5, lrintf(e->dragInnov[0] * 100.0f));
-    DEBUG_SET(DEBUG_POS_EKF, 6, lrintf(e->dragInnov[1] * 100.0f));
-    DEBUG_SET(DEBUG_POS_EKF, 7, lrintf(RADIANS_TO_DEGREES(posEkfTiltDiff(e, rMat)) * 10.0f));
+    if (debugMode == DEBUG_POS_EKF) {       // (the debug values cost an acosf: only when they are looked at)
+        DEBUG_SET(DEBUG_POS_EKF, 0, lrintf(e->xy.lastInnov[0] * 1000.0f));
+        DEBUG_SET(DEBUG_POS_EKF, 1, lrintf(e->xy.lastInnov[1] * 1000.0f));
+        DEBUG_SET(DEBUG_POS_EKF, 2, lrintf(e->z.lastInnov[2] * 1000.0f));
+        DEBUG_SET(DEBUG_POS_EKF, 3, lrintf(e->xy.lastNis * 100.0f));
+        DEBUG_SET(DEBUG_POS_EKF, 4, lrintf(e->z.lastNis * 100.0f));
+        DEBUG_SET(DEBUG_POS_EKF, 5, lrintf(e->dragInnov[0] * 100.0f));
+        DEBUG_SET(DEBUG_POS_EKF, 6, lrintf(e->dragInnov[1] * 100.0f));
+        DEBUG_SET(DEBUG_POS_EKF, 7, lrintf(RADIANS_TO_DEGREES(posEkfTiltDiff(e, rMat)) * 10.0f));
+    }
 #ifdef USE_POS_EKF_PROF
     profTaskEnd(profT0, e);
 #endif

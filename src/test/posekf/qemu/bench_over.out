@@ -1,0 +1,20 @@
+airborne, 1 kHz, no work items
+   syncWrites: avg 59 max 65 instr
+   posEkfLinkInput: avg 61 max 65 instr
+   posEkfPredict (nominal + windows + scheduling): avg 771 max 2815 instr
+   mirror: avg 237 max 398 instr
+     of it mirrorYaw (measured again, alone): avg 57 max 59 instr
+   sum of the four: avg 1131 max 3238 instr
+   sum of the four, calls that ran no item: avg 842 max 1005 instr
+     predict alone, same calls: avg 489 max 541 instr
+armed on the ground, 1 kHz, no work items
+   syncWrites: avg 60 max 65 instr
+   posEkfLinkInput: avg 60 max 65 instr
+   posEkfPredict (nominal + windows + scheduling): avg 789 max 2821 instr
+   mirror: avg 241 max 386 instr
+     of it mirrorYaw (measured again, alone): avg 57 max 59 instr
+   sum of the four: avg 1151 max 3244 instr
+   sum of the four, calls that ran no item: avg 849 max 1000 instr
+     predict alone, same calls: avg 492 max 505 instr
+done
+qemu-system-arm: terminating on signal 15 from pid 43269 (<unknown process>)

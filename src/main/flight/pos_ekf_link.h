@@ -140,6 +140,12 @@ typedef struct posEkfLink_s {
     bool batch;             // inside posLoopCoreFix: the height's pre-check only notes that z may go along
     bool zPass;
     uint16_t fixSeqSeen;    // the EKF's completed fixes counted so far (settle counts)
+    uint16_t pGenSeen;      // the EKF's pGen the covariance part of the mirror was last taken at
+    uint16_t evGenSeen;     // the EKF's evGen the counters of the mirror were last taken at
+    bool evDirty;           // the link changed what they hold (refusals of the vertical channel's own)
+    uint8_t pMirDue;        // bits 0..2: the covariance parts (z, x, y) of the mirror still to be taken
+    uint8_t yawAge;         // mirror steps since the heading was taken with atan2f (255: take it now)
+    float yawPsi, yawC, yawS;   // the mirrored heading and the body x axis it came from
     uint32_t writes;        // loop writes carried into the EKF
     uint32_t lastStepUs;
     uint32_t lastCost;      // the cost model's total of the last step (the EKF's call and the link's own work), instructions

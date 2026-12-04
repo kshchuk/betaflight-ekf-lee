@@ -660,6 +660,7 @@ static __attribute__((noinline)) EKF_FAST_CODE void pRun(posEkf_t *e)
     if (u->clamp) {
         covClamp(e);
     }
+    e->pGen++;
 }
 
 // inject dx into the nominal state (p, v, q left-multiplied by Exp(dth), biases clamped) and carry it into the past
@@ -727,6 +728,7 @@ static EKF_COLD void setHeading(posEkf_t *e, float delta)
     histCorrect(e, zero, zero, zero, delta);
     zeroCross(e->P, ITH + 2);
     e->P[ITH + 2][ITH + 2] = sq(e->p.yawSigma);
+    e->pGen++;
 }
 
 static EKF_COLD void restartVelXY(posEkf_t *e)
@@ -736,6 +738,7 @@ static EKF_COLD void restartVelXY(posEkf_t *e)
         zeroCross(e->P, IV + a);
         e->P[IV + a][IV + a] = maxf(e->P[IV + a][IV + a], sq(0.5f));
     }
+    e->pGen++;
 }
 
 // ------------------------------------------------------------------------------------------------ API: setup
@@ -847,6 +850,7 @@ void posEkfSetQuat(posEkf_t *e, const float q[4])
         zeroCross(e->P, ITH + i);
         e->P[ITH + i][ITH + i] = sq(i < 2 ? e->p.initSigmaTilt : e->p.initSigmaYaw);
     }
+    e->pGen++;
     if (e->histCount) {
         e->histCos[e->histHead] = e->R[0][0];
         e->histSin[e->histHead] = e->R[1][0];
@@ -883,6 +887,8 @@ void posEkfResetXY(posEkf_t *e, const float pxy[2])
     }
     e->xy.initialised = true;
     e->xy.rejectRun = 0;
+    e->evGen++;
+    e->pGen++;
 }
 
 void posEkfZeroHorizontalVelocity(posEkf_t *e)
@@ -993,6 +999,7 @@ static EKF_COLD void alignTilt(posEkf_t *e, const float fm[3], float fn, float s
         e->P[ITH + i][ITH + i] = sq(sigma);
     }
     e->tiltInit = true;
+    e->pGen++;
 }
 
 // the tilt anchored to Betaflight's attitude (a complementary filter on the same IMU: its tilt does not drift off the way
@@ -1015,6 +1022,7 @@ static __attribute__((noinline)) EKF_FAST_CODE void tiltRefItem(posEkf_t *e)
         for (int a = 0; a < 3; a++) {
             e->P[IV + a][IV + a] = maxf(e->P[IV + a][IV + a], sq(0.3f));
         }
+        e->pGen++;
         e->tiltResets++;
         return;
     }
@@ -1044,6 +1052,7 @@ static __attribute__((noinline)) EKF_FAST_CODE void tiltRefItem(posEkf_t *e)
             const float v = 0.25f * (y[0] * y[0] + y[1] * y[1]);
             e->P[ITH][ITH] = maxf(e->P[ITH][ITH], v);
             e->P[ITH + 1][ITH + 1] = maxf(e->P[ITH + 1][ITH + 1], v);
+            e->pGen++;
             continue;
         }
         break;
@@ -1061,6 +1070,7 @@ static __attribute__((noinline)) EKF_FAST_CODE void tiltRefItem(posEkf_t *e)
 static EKF_COLD void impactItem(posEkf_t *e)
 {
     e->impactPend = false;
+    e->evGen++;
     for (int a = 0; a < 2; a++) {
         e->P[IV + a][IV + a] = maxf(e->P[IV + a][IV + a], sq(0.5f));
         e->P[IP + a][IP + a] = maxf(e->P[IP + a][IP + a], sq(0.15f));
@@ -1071,6 +1081,7 @@ static EKF_COLD void impactItem(posEkf_t *e)
     }
     e->P[IV + 2][IV + 2] = maxf(e->P[IV + 2][IV + 2], sq(0.5f));
     zeroCross(e->P, IV + 2);
+    e->pGen++;
     posEkfChan_t *ch[2] = { &e->xy, &e->z };
     for (int i = 0; i < 2; i++) {
         ch[i]->lastFixCapUs = e->lastUs;
@@ -1394,6 +1405,7 @@ static __attribute__((noinline)) EKF_FAST_CODE int chanDecide(posEkf_t *e, posEk
             }
         }
         histCorrect(e, dp, dv, zero, 0.0f);
+        e->pGen++;
         ch->initialised = true;
         ch->rejectRun = 0;
         ch->lastFixUs = arrivalUs;
@@ -1581,6 +1593,7 @@ static __attribute__((noinline)) EKF_FAST_CODE void xyfFuse(posEkf_t *e)
     float dx[POS_EKF_N];
     zeroN(dx);
     e->xyfPend = false;
+    e->evGen++;
     fuse2(e, &e->xyf.H[0], e->xyf.h[0], &e->xyf.H[1], e->xyf.h[1], e->xyf.y, e->xyf.Rd, 0, dx);
     if (e->strict && e->p.gateVelXy > 0.0f) {
         clampFix(&e->p, f, dx, impactOpen(e));
@@ -1599,6 +1612,7 @@ static __attribute__((noinline)) EKF_FAST_CODE void fixStage(posEkf_t *e)
 {
     posEkfFixSlot_t *f = &e->fq[e->fqHead];
     const posEkfParams_t *prm = &e->p;
+    e->evGen++;
     const float Rn = sq(f->sigma > 0.0f ? f->sigma : prm->fixSigma);
     cap_t c;
     if (!capLocate(e, f->captureUs, f->arrivalUs, &c)) {
@@ -1800,6 +1814,7 @@ static __attribute__((noinline)) EKF_FAST_CODE void covStage2(posEkf_t *e)
     e->P[IBA + 2][IBA + 2] += s->qbaz;
     covClamp(e);
     e->covPend = false;
+    e->pGen++;
 }
 
 // P with the covariance step and the measurement update that are deferred applied (whatever reads or writes P calls it)
@@ -1826,6 +1841,11 @@ static __attribute__((noinline)) EKF_FAST_CODE void pFlush(posEkf_t *e)
 EKF_FAST_CODE void posEkfSyncCov(posEkf_t *e)
 {
     pFlush(e);
+}
+
+EKF_FAST_CODE bool posEkfPSettled(const posEkf_t *e)
+{
+    return !e->covPend && !e->pu.n;
 }
 
 // the cost model: instructions of an item, measured on a Cortex-M4F (qemu/bench_link.c, run_bench.sh); the first four are
@@ -2100,6 +2120,7 @@ void posEkfSetVertical(posEkf_t *e, float dz, float dvz, float dbUp)
 void posEkfInflate(posEkf_t *e, const float varV[3], const float varBaWorld[3], float delay)
 {
     pFlush(e);
+    e->pGen++;
     for (int i = 0; i < 3; i++) {
         if (varV[i] > e->P[3 + i][3 + i]) {
             const float d = varV[i] - e->P[3 + i][3 + i];

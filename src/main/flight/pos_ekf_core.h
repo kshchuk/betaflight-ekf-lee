@@ -138,8 +138,12 @@
 #ifndef POS_EKF_CALL_BUDGET
 #define POS_EKF_CALL_BUDGET     2200
 #endif
+#ifndef POS_EKF_CALL_RATE       // (overridable for the per-call overhead bench: no work items)
 #define POS_EKF_CALL_RATE       1200
+#endif
+#ifndef POS_EKF_CALL_BANK
 #define POS_EKF_CALL_BANK       4400
+#endif
 #define POS_EKF_PRED_COST       1000
 #define POS_EKF_AUX_SKIP        3       // fix stages that may overtake a waiting anchor / drag / ground item
 #define POS_EKF_REF_DT          0.0011f
@@ -366,6 +370,8 @@ typedef struct posEkf_s {
     uint16_t staleFixes;
     uint8_t lastFixFlags;       // the bitmask of the last fix completed (1 xy, 2 z, 4 yaw fused); fixSeq counts them
     uint32_t steps;
+    uint16_t evGen;             // counts the fix stages and impacts that ran (the counters the link mirrors changed)
+    uint16_t pGen;              // counts the changes of P (the link takes the covariance part of its mirror after one)
 } posEkf_t;
 
 void posEkfParamsDefaults(posEkfParams_t *p);
@@ -374,6 +380,8 @@ void posEkfSetQuat(posEkf_t *e, const float q[4]);              // attitude from
 // propagate; then the work items that fit the call's budget (the cost model above; lastCost / lastItems say what the call
 // spent): the covariance step every POS_EKF_COV_DT, the next stages of a queued fix, a drag / ground scalar update.
 void posEkfPredict(posEkf_t *e, const posEkfInput_t *in);
+// P holds no step or update in progress (it may be read as it is)
+bool posEkfPSettled(const posEkf_t *e);
 // the covariance with every deferred update applied (the host tests, the mirror read P as it is)
 void posEkfSyncCov(posEkf_t *e);
 // queue a fix (copies it, ~100 instructions): true if queued, false when the queue is full (fixDropped counts them).

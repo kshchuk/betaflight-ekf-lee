@@ -105,16 +105,17 @@ void posEkfParamsFromScaled(posEkfParams_t *p, const posEkfScaled_t *c)
 
 /* ------------------------------------------------------------------ mirror */
 
+// What the loops read of the estimator, computed only as often as it changes: the state, the counters and the fix timing
+// are copied every step (~100 instructions); the variances and covariances that come from P (the bias seen along an
+// axis: u' P_ba u) once after P has changed and is whole (a covariance step or update in progress is not read), one of
+// the three estimators per step; the heading by its increment from the last one (one division, no atan2f).
+
 // u' P_ba u and e_row' P u over the bias block (indices 9..11)
 static EKF_FAST_CODE float biasVar(const posEkf_t *e, const float u[3])
 {
-    float s = 0.0f;
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 3; j++) {
-            s += u[i] * e->P[9 + i][9 + j] * u[j];
-        }
-    }
-    return s;
+    const float a = e->P[9][9], b = e->P[10][10], c = e->P[11][11];
+    return u[0] * u[0] * a + u[1] * u[1] * b + u[2] * u[2] * c +
+           2.0f * (u[0] * u[1] * e->P[9][10] + u[0] * u[2] * e->P[9][11] + u[1] * u[2] * e->P[10][11]);
 }
 
 static EKF_FAST_CODE float biasCov(const posEkf_t *e, int row, const float u[3])
@@ -127,23 +128,72 @@ static EKF_FAST_CODE uint8_t sat8(int v)
     return (uint8_t)(v > 255 ? 255 : v);
 }
 
-static EKF_FAST_CODE void mirror(posEkfLink_t *l)
+// the heading psi = atan2(R10, R00): from the last one by the angle between the two body x axes, a series for the small
+// step; atan2f again at the start, after a jump (a heading reset) and every 256 steps (no drift builds up)
+static EKF_FAST_CODE float mirrorYaw(posEkfLink_t *l)
+{
+    const float c = l->ekf.R[0][0], s = l->ekf.R[1][0];
+    float psi = l->yawPsi;
+    if (l->yawAge < 255) {
+        const float cr = l->yawC * s - l->yawS * c, dt = l->yawC * c + l->yawS * s;
+        if (dt > 0.2f && fabsf(cr) < 0.05f * dt) {
+            const float t = cr / dt, t2 = t * t;
+            psi += t * (1.0f - t2 * (1.0f / 3.0f) + t2 * t2 * 0.2f);
+            if (psi > 3.14159265f) {
+                psi -= 6.2831853f;
+            } else if (psi < -3.14159265f) {
+                psi += 6.2831853f;
+            }
+            l->yawAge++;
+            goto done;
+        }
+    }
+    psi = atan2f(s, c);
+    l->yawAge = 0;
+done:
+    l->yawPsi = psi;
+    l->yawC = c;
+    l->yawS = s;
+    return psi;
+}
+
+// part 0: the vertical channel's variances, 1 and 2: those of x and y
+static EKF_FAST_CODE void mirrorP(posEkfLink_t *l, int part)
 {
     const posEkf_t *e = &l->ekf;
-    float R[3][3];
-    posEkfRotation(e, R);
+    if (part == 0) {
+        altLoopEst_t *z = &l->alt->est;
+        const float *Rz = e->R[2];
+        z->P[0][0] = e->P[2][2];
+        z->P[0][1] = z->P[1][0] = e->P[2][5];
+        z->P[1][1] = e->P[5][5];
+        z->P[2][2] = biasVar(e, Rz);
+        z->P[0][2] = z->P[2][0] = biasCov(e, 2, Rz);
+        z->P[1][2] = z->P[2][1] = biasCov(e, 5, Rz);
+        l->mir.zP11 = z->P[1][1];
+        l->mir.zP22 = z->P[2][2];
+        return;
+    }
+    posLoopCore_t *pc = l->pos;
+    if (!pc) {
+        return;
+    }
+    const int i = part - 1;
+    altLoopEst_t *x = &pc->est[i];
+    x->P[0][0] = e->P[i][i];
+    x->P[0][1] = x->P[1][0] = e->P[i][3 + i];
+    x->P[1][1] = e->P[3 + i][3 + i];
+    x->P[2][2] = biasVar(e, e->R[i]);
+    x->P[0][2] = x->P[2][0] = biasCov(e, i, e->R[i]);
+    x->P[1][2] = x->P[2][1] = biasCov(e, 3 + i, e->R[i]);
+}
 
-    // vertical channel: z, vz and the up-bias (R ba)_z
+// the counters, flags and timestamps of the fix channels and of the heading: they change when a fix stage or an impact has run
+// (the EKF's evGen) or when the link has booked a refusal of the vertical channel's own
+static EKF_FAST_CODE void mirrorEvents(posEkfLink_t *l)
+{
+    const posEkf_t *e = &l->ekf;
     altLoopEst_t *z = &l->alt->est;
-    z->x[0] = e->pos[2];
-    z->x[1] = e->vel[2];
-    z->x[2] = R[2][0] * e->ba[0] + R[2][1] * e->ba[1] + R[2][2] * e->ba[2];
-    z->P[0][0] = e->P[2][2];
-    z->P[0][1] = z->P[1][0] = e->P[2][5];
-    z->P[1][1] = e->P[5][5];
-    z->P[2][2] = biasVar(e, R[2]);
-    z->P[0][2] = z->P[2][0] = biasCov(e, 2, R[2]);
-    z->P[1][2] = z->P[2][1] = biasCov(e, 5, R[2]);
     z->initialised = e->z.initialised;
     z->lastFixUs = e->z.lastFixUs;
     z->lastFixCapUs = e->z.lastFixCapUs;
@@ -156,31 +206,14 @@ static EKF_FAST_CODE void mirror(posEkfLink_t *l)
     z->runMin = e->z.runMin[2];
     z->runMax = e->z.runMax[2];
     z->gapAtRun = e->z.gapAtRun;
-    z->histZ[0] = z->x[0];
-    l->mir.zx[0] = z->x[0];
-    l->mir.zx[1] = z->x[1];
-    l->mir.zx[2] = z->x[2];
-    l->mir.zP11 = z->P[1][1];
-    l->mir.zP22 = z->P[2][2];
     l->mir.zRej = z->rejected;
     l->mir.zRun = z->rejectRun;
-
-    // horizontal estimator and the heading
     posLoopCore_t *pc = l->pos;
     if (!pc) {
         return;
     }
     for (int i = 0; i < 2; i++) {
         altLoopEst_t *x = &pc->est[i];
-        x->x[0] = e->pos[i];
-        x->x[1] = e->vel[i];
-        x->x[2] = R[i][0] * e->ba[0] + R[i][1] * e->ba[1] + R[i][2] * e->ba[2];
-        x->P[0][0] = e->P[i][i];
-        x->P[0][1] = x->P[1][0] = e->P[i][3 + i];
-        x->P[1][1] = e->P[3 + i][3 + i];
-        x->P[2][2] = biasVar(e, R[i]);
-        x->P[0][2] = x->P[2][0] = biasCov(e, i, R[i]);
-        x->P[1][2] = x->P[2][1] = biasCov(e, 3 + i, R[i]);
         x->initialised = e->xy.initialised;
         x->lastFixUs = e->xy.lastFixUs;
         x->lastFixCapUs = e->xy.lastFixCapUs;
@@ -194,12 +227,54 @@ static EKF_FAST_CODE void mirror(posEkfLink_t *l)
         x->runMax = e->xy.runMax[i];
         x->gapAtRun = e->xy.gapAtRun;
     }
-    pc->extYaw = posEkfYaw(e);
     pc->yawInit = e->yawInit;
     pc->yawFused = e->yawFused;
     pc->yawRejected = e->yawRejected;
     pc->yawRejectRun = e->yawRejectRun;
     pc->lastYawFixUs = e->lastYawFixUs;
+}
+
+static EKF_FAST_CODE void mirror(posEkfLink_t *l)
+{
+    const posEkf_t *e = &l->ekf;
+
+    // vertical channel: z, vz and the up-bias (R ba)_z
+    altLoopEst_t *z = &l->alt->est;
+    z->x[0] = e->pos[2];
+    z->x[1] = e->vel[2];
+    z->x[2] = e->R[2][0] * e->ba[0] + e->R[2][1] * e->ba[1] + e->R[2][2] * e->ba[2];
+    z->histZ[0] = z->x[0];
+    l->mir.zx[0] = z->x[0];
+    l->mir.zx[1] = z->x[1];
+    l->mir.zx[2] = z->x[2];
+
+    // horizontal estimator and the heading
+    posLoopCore_t *pc = l->pos;
+    if (pc) {
+        for (int i = 0; i < 2; i++) {
+            altLoopEst_t *x = &pc->est[i];
+            x->x[0] = e->pos[i];
+            x->x[1] = e->vel[i];
+            x->x[2] = e->R[i][0] * e->ba[0] + e->R[i][1] * e->ba[1] + e->R[i][2] * e->ba[2];
+        }
+        pc->extYaw = mirrorYaw(l);
+    }
+
+    if (e->evGen != l->evGenSeen || l->evDirty) {
+        l->evGenSeen = e->evGen;
+        l->evDirty = false;
+        mirrorEvents(l);
+    }
+    // the covariance's share: due after a change of P, one part per step once P is whole
+    if (e->pGen != l->pGenSeen && posEkfPSettled(e)) {
+        l->pGenSeen = e->pGen;
+        l->pMirDue = 7;
+    }
+    if (l->pMirDue) {
+        const int part = (l->pMirDue & 1) ? 0 : ((l->pMirDue & 2) ? 1 : 2);
+        l->pMirDue = (uint8_t)(l->pMirDue & ~(1u << part));
+        mirrorP(l, part);
+    }
 }
 
 /* ------------------------------------------------------- the loops' writes */
@@ -216,6 +291,7 @@ static EKF_FAST_CODE void absorbRefusals(posEkfLink_t *l)
     }
     l->mir.zRej = z->rejected;
     l->mir.zRun = z->rejectRun;
+    l->evDirty = true;
 }
 
 static EKF_FAST_CODE void syncWrites(posEkfLink_t *l)
@@ -249,6 +325,7 @@ static EKF_FAST_CODE void syncWrites(posEkfLink_t *l)
     if (l->ekf.z.fused != l->zFusedSeen) {
         l->zFusedSeen = l->ekf.z.fused;
         l->zExtraRun = 0;       // a fused fix ends the run of refused ones
+        l->evDirty = true;
     }
 }
 
@@ -356,8 +433,15 @@ EKF_FAST_CODE void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in)
     if (l->ekf.z.fused != l->zFusedSeen) {
         l->zFusedSeen = l->ekf.z.fused;
         l->zExtraRun = 0;       // a fused fix ends the run of refused ones
+        l->evDirty = true;
     }
+    l->yawAge = 255;            // (atan2f at the first mirror)
+    l->evDirty = true;
     mirror(l);
+    for (int part = 0; part < 3; part++) {
+        mirrorP(l, part);
+    }
+    l->pGenSeen = l->ekf.pGen;
 }
 
 void posEkfLinkInit(posEkfLink_t *l, const posEkfParams_t *p, altLoopCore_t *alt, posLoopCore_t *pos)
@@ -376,5 +460,11 @@ void posEkfLinkInit(posEkfLink_t *l, const posEkfParams_t *p, altLoopCore_t *alt
         pos->extFix = posFix;
         pos->extCtx = l;
     }
+    l->yawAge = 255;            // (atan2f at the first mirror)
+    l->evDirty = true;
     mirror(l);
+    for (int part = 0; part < 3; part++) {
+        mirrorP(l, part);
+    }
+    l->pGenSeen = l->ekf.pGen;
 }
