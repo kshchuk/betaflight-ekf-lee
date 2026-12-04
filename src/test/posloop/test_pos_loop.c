@@ -1212,6 +1212,7 @@ static void testEkfLink(void)
     CHECK(fabsf(alt.est.x[2] - posEkfBiasUp(&L.ekf)) < 1e-6f && fabsf(alt.est.P[1][1] - L.ekf.P[5][5]) < 1e-9f &&
           fabsf(pc.est[1].P[1][1] - L.ekf.P[4][4]) < 1e-9f, "mirrored bias and variances are the EKF's");
     // the loops' writes (guard trip: climb rate and bias; lift-off: height, climb rate, variances) reach the EKF
+    alt.state = ALT_STATE_FLY;      // (in the air: no zero-velocity update meets the write in the step that carries it)
     const float vz0 = L.ekf.vel[2], z0 = L.ekf.pos[2], b0 = posEkfBiasUp(&L.ekf);
     alt.est.x[1] += 0.3f;
     alt.est.x[0] += 0.05f;

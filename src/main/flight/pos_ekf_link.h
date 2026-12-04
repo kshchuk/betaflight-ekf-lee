@@ -142,7 +142,11 @@ typedef struct posEkfLink_s {
     uint16_t fixSeqSeen;    // the EKF's completed fixes counted so far (settle counts)
     uint32_t writes;        // loop writes carried into the EKF
     uint32_t lastStepUs;
+    uint32_t lastCost;      // the cost model's total of the last step (the EKF's call and the link's own work), instructions
 } posEkfLink_t;
+
+// the link's own work per step (inputs, writes, mirror) on a Cortex-M4F, instructions (qemu/bench_link.c)
+#define POS_EKF_LINK_COST   450
 
 // Fixes are queued in the EKF (posEkfFixMask copies them; their stages run over the next predicts), so they cost the
 // serial task next to nothing; the settle counts follow their completion.
@@ -150,6 +154,8 @@ typedef struct posEkfLink_s {
 void posEkfLinkInit(posEkfLink_t *l, const posEkfParams_t *p, altLoopCore_t *alt, posLoopCore_t *pos);
 // One EKF period: the loops' writes, predict (with the ground and drag updates), mirror.
 void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in);
+// the cost model's estimate of the next step (instructions), for the scheduler's anticipated execution time
+uint32_t posEkfLinkNextCost(const posEkfLink_t *l);
 // The same as the loops see it: posEkfLinkInput() is what the step feeds the EKF.
 void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *in, posEkfInput_t *u);
 

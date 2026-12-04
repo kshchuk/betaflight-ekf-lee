@@ -54,10 +54,16 @@
  *     a bias are not mixed up: after the alignment they stay correlated and the drag update in flight corrects both.
  *   - the drag update is a Schmidt-consider update (no gain on p_z, v_z, ba_z, bg), refuses innovations beyond
  *     dragInnovMax and applies at most dragDvMax / dbFixMax; zuptKeepBias freezes the biases of the zero-velocity update.
- *   - CPU budget (<= 5k Cortex-M4 instructions per posEkfPredict call, 3.5k on average, a fix call <= 1k): the
- *     covariance step runs every POS_EKF_COV_DT of predicts over the block (mean R f, last rotation), the history is
- *     stored at that rate, and ONE work item runs per predict: a queued fix's stages, a drag or ground scalar, the lazy
- *     history flush. posEkfFix only queues; the result is asynchronous (fixSeq, lastFixFlags). A fix is fused with a
+ *   - CPU budget (HIL runs set ARMING_DISABLED_LOAD: a call that overran the scheduler's estimate by 224 us): a posEkfPredict
+ *     call is bounded: the nominal step (POS_EKF_PRED_COST) and at most POS_EKF_CALL_BUDGET of work items, ~6.2k Cortex-M4F
+ *     instructions with the link, ~60 us at 168 MHz, 1.2x the average call (the Betaflight scheduler gives a cooperative
+ *     task ~60 us in a gyro cycle). The covariance step runs every POS_EKF_COV_DT of predicts over the block (mean R f, last
+ *     rotation), the history is stored at that rate, and the work is cut into items of 1.4-3.3k instructions (itemCost) that are
+ *     paid from a token bucket in priority order, as many as fit the call's budget: the two halves of the covariance step
+ *     (G = F P, then P = G F' + noise), the covariance update of a measurement (the item before it has the gain and the state
+ *     correction, P <- P - K h' is the next one: whatever reads P meanwhile applies it first), a queued fix's stages, a drag
+ *     or ground scalar, the lazy history flush. posEkfFix only queues; the result is asynchronous (fixSeq, lastFixFlags,
+ *     complete when its last covariance update has run; posEkfSyncCov applies what is deferred). A fix is fused with a
  *     covariance up to POS_EKF_COV_DT old and each stage injects its own correction (sequential
  *     updates, x and y as one 2x2 update). With the optimal gain the Joseph form is P - K h', which is what is computed;
  *     the full form is used for the consider updates.
@@ -101,6 +107,21 @@
 #define POS_EKF_HIST_FLUSH      8       // stored entries between flushes of the lazy history correction
 #endif
 #define POS_EKF_FIXQ            2       // vision fixes waiting
+
+// The cost model of one posEkfPredict call, in Cortex-M4F instructions (qemu/run_bench.sh measures them, BENCH=bench_link):
+// the nominal step costs POS_EKF_PRED_COST; the work items are paid from a bucket that gains POS_EKF_CALL_RATE per call
+// (at most POS_EKF_CALL_BANK: what an item that did not fit leaves), and a call spends at most POS_EKF_CALL_BUDGET of it
+// (an item waits until it fits). A task whose period (a moving average of dt) is longer than POS_EKF_SLOW_DT (179 Hz) gets
+// all three in proportion, up to 3 times: the work is by time, not by calls. At ~10 ns per instruction on the board (168 MHz,
+// wait states, the interrupts of the gyro cycle) a call stays near 60 us, the room a cooperative task has in a gyro cycle.
+#ifndef POS_EKF_CALL_BUDGET
+#define POS_EKF_CALL_BUDGET     5000
+#endif
+#define POS_EKF_CALL_RATE       4400
+#define POS_EKF_CALL_BANK       7000
+#define POS_EKF_PRED_COST       1100
+#define POS_EKF_AUX_SKIP        3       // fix stages that may overtake a waiting anchor / drag / ground item
+#define POS_EKF_SLOW_DT         0.0056f
 
 #define POS_EKF_FIX_XY          1
 #define POS_EKF_FIX_Z           2
@@ -205,6 +226,31 @@ typedef struct posEkfFixSlot_s {
     float dpApplied[3], dvApplied[3], dbaApplied[3];     // strict: what the fix has moved so far
 } posEkfFixSlot_t;
 
+// work items (the priority order of the scheduler is the order of their selection in posEkfPredict)
+enum {
+    POS_EKF_ITEM_COV1, POS_EKF_ITEM_COV2, POS_EKF_ITEM_PU, POS_EKF_ITEM_IMPACT, POS_EKF_ITEM_FLUSH, POS_EKF_ITEM_YAW,
+    POS_EKF_ITEM_XYG, POS_EKF_ITEM_XYF, POS_EKF_ITEM_Z, POS_EKF_ITEM_TILT, POS_EKF_ITEM_DRAG, POS_EKF_ITEM_GROUND,
+    POS_EKF_ITEM_N, POS_EKF_ITEM_NONE = POS_EKF_ITEM_N
+};
+
+// the block of predicts a covariance step covers (taken when the step starts), and its intermediate G = F P
+typedef struct ekfCovSnap_s {
+    float rf[3];            // sum of dt R f over the block
+    float Rdt[3][3];        // block length times the rotation
+    float D;                // block length
+    float qbaz;             // the throttle model's noise
+    float G[9][POS_EKF_N];
+} ekfCovSnap_t;
+
+// a covariance update P <- P - K h' (n = 1) or P - K0 h0' - K1 h1' (n = 2) that has its gain and not yet its P; a state in
+// `freeze` has gain zero and its row follows P_ij - h_i K_j (Schmidt-consider)
+typedef struct ekfRank_s {
+    uint8_t n;              // 0: nothing pending
+    bool clamp;             // the diagonal limits are applied after it
+    uint16_t freeze;
+    float h[2][POS_EKF_N], K[2][POS_EKF_N];
+} ekfRank_t;
+
 typedef struct posEkf_s {
     posEkfParams_t p;
     float pos[3], vel[3], q[4], ba[3], bg[3];
@@ -241,7 +287,17 @@ typedef struct posEkf_s {
     float fSlow;
     bool fSlowValid, impactPend, impactArm;
     uint32_t impactUs, lastGroundUs;
-    float workCredit;          // work items owed: dt / POS_EKF_STEP_DT per predict, spent one per item
+    // the covariance step in two items: G = F P (stage 1, with the block's sums taken), P = G F' + noise (stage 2)
+    bool covPend;
+    ekfCovSnap_t cov;
+    // the covariance update of the last scalar / 2x2 measurement, P <- P - K h' (the next item; anything that reads P first)
+    ekfRank_t pu;
+    uint32_t credit;            // instructions of work items the next call may spend (the token bucket)
+    float dtAvg;                // s, the task's period (a moving average of dt)
+    uint8_t auxSkip;            // fix stages that went before the waiting aux item (POS_EKF_AUX_SKIP)
+    bool fixWait;               // the oldest fix has run its last stage and waits for its covariance update
+    uint32_t lastCost;          // the cost model's total of the last posEkfPredict call (instructions)
+    uint16_t lastItems;         // the items (1 << POS_EKF_ITEM_*) it ran
     bool tiltPend;
     float tiltUp[3];
     uint8_t dragAxis;
@@ -280,9 +336,13 @@ typedef struct posEkf_s {
 void posEkfParamsDefaults(posEkfParams_t *p);
 void posEkfInit(posEkf_t *e, const posEkfParams_t *p);
 void posEkfSetQuat(posEkf_t *e, const float q[4]);              // attitude from the host's AHRS (tilt prior only)
-// propagate; then one work item per POS_EKF_STEP_DT of dt (1..3): the covariance step every POS_EKF_COV_DT, else the next stage of a queued
-// fix, else a drag / ground scalar update. <= ~4.5k instructions per call on a Cortex-M4F.
+// propagate; then the work items that fit the call's budget (the cost model above; lastCost / lastItems say what the call
+// spent): the covariance step every POS_EKF_COV_DT, the next stages of a queued fix, a drag / ground scalar update.
 void posEkfPredict(posEkf_t *e, const posEkfInput_t *in);
+// the cost model's estimate of the next call: the nominal step and the items that are due now (instructions), for the scheduler
+uint32_t posEkfNextCost(const posEkf_t *e);
+// the covariance with every deferred update applied (the host tests, the mirror read P as it is)
+void posEkfSyncCov(posEkf_t *e);
 // queue a fix (copies it, ~100 instructions): true if queued, false when the queue is full (fixDropped counts them).
 // The result arrives asynchronously within a few predicts: fixSeq increments and lastFixFlags is the bitmask (1 xy,
 // 2 z, 4 yaw fused); the channel and yaw counters and lastInnov are updated as the stages run.
