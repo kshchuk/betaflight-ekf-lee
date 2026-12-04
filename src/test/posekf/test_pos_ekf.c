@@ -1969,6 +1969,26 @@ static void testLiftoff(void)
     printf("   a 5 cm fix, 0.17 s old, after P_vv is opened to 0.3^2: dv_z %.3f without the delay's covariance, %.3f with it\n", dvPlain, dvDelay);
     CHECK(dvPlain < -0.1, "without the delay the fix moves v_z by %g (the test would prove nothing)", dvPlain);
     CHECK(dvDelay > -0.03, "with the delay the fix moves v_z by %g (a climb that has happened is not read as a slower one)", dvDelay);
+    // (5) the gate does not keep a wrong velocity after a touchdown with no fixes: the refused updates leave P_vv to grow
+    // (and a landing opens it), so the zero-velocity update takes it back within 3 s, whichever way it was wrong
+    double worstTd = 0.0;
+    for (int k = 0; k < 4; k++) {
+        static const double VE[4] = { 0.4, -0.4, 0.8, 0.25 };
+        hov_t t;
+        hovInit(&t, &prm);
+        t.e.tiltInit = true;
+        t.in.airborne = true;
+        t.in.throttle = 0.4f;
+        hovSettle(&t, 40);
+        t.in.airborne = false;
+        t.in.onGround = true;
+        t.in.throttle = 0.0f;
+        t.e.vel[2] = (float)VE[k];
+        hovSteps(&t, 750);
+        worstTd = fmax(worstTd, fabs(t.e.vel[2]));
+    }
+    printf("   touchdown with v_z wrong by 0.25 to 0.8 m/s and no fixes: |v_z| after 3 s at most %.3f\n", worstTd);
+    CHECK(worstTd < 0.05, "the gated update takes a wrong velocity back after a touchdown without fixes: |v_z| %g", worstTd);
 }
 
 /* ---------------------------------------------------------------- tilt anchor to Betaflight's attitude */

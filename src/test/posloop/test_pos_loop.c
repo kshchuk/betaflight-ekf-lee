@@ -258,16 +258,17 @@ typedef struct plant_s {
     // the HIL board's conditions (all 0 = off): loop period, EKF task rate and its period jitter, fix rate and the
     // age jitter, vision loss above a climb rate (+ how long it stays lost), the take-off height, the firmware's hover
     float loopDt, ekfHz, ekfJit, fixHz, fixLatJit, visLossVz, visLossHold, tkoZ, fwHover;
+    float visGap0, visGap1;     // no fix is captured in [visGap0, visGap1) s (0 = off): the first ones the loops see come during a climb
 } plant_t;
-static const plant_t PLANT_IDEAL = { 1.0f, 0.42f, 0.03f, 0.0f, 0.0f, 0.31f, 0.0f, 0.0f, 0.1f, 0.01f, 16.0f, 0.0f, 0, 0, 0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-static const plant_t PLANT_REAL = { 1.3f, 0.35f, 0.04f, 0.025f, 7.2f, 0.29f, 7.2f, 1.0f, 0.19f, 0.01f, 30.0f, 0.0f, 0, 0, 0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const plant_t PLANT_IDEAL = { 1.0f, 0.42f, 0.03f, 0.0f, 0.0f, 0.31f, 0.0f, 0.0f, 0.1f, 0.01f, 16.0f, 0.0f, 0, 0, 0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const plant_t PLANT_REAL = { 1.3f, 0.35f, 0.04f, 0.025f, 7.2f, 0.29f, 7.2f, 1.0f, 0.19f, 0.01f, 30.0f, 0.0f, 0, 0, 0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 // the HIL board (G473 running src/main/hil's SIH model, 20261203): thrust ~ n^2 with n = throttle * vcell / vRef (so ~
 // (thr / hover)^2), the rotor 20 ms (+ 4 ms of the mixer and the DShot frame), the accelerometer's throttle offset the same
 // 7.2 m/s^2 per unit over 0.29 that the firmware corrects, a quiet sensor; the alt/pos loops at 483 Hz, the EKF task at
 // 194 Hz (+- 40 % period jitter), vision at 30 Hz 50-80 ms old, lost while the climb is above 1.5 m/s and back 1 s after
 // it, an auto take-off to 0.24 m; the true hover (0.37 here, the Mac's true_hover) against the firmware's 0.40 guess
 static const plant_t PLANT_HIL = { 2.0f, 0.31f, 0.02f, 0.004f, 7.2f, 0.29f, 7.2f, 0.05f, 0.17f, 0.005f, 12.0f, 0.0f, 0, 0, 0, 0, 0,
-                                   1.0f / 483.0f, 194.0f, 0.4f, 30.0f, 0.03f, 1.5f, 1.0f, 0.24f, 0.40f };
+                                   1.0f / 483.0f, 194.0f, 0.4f, 30.0f, 0.03f, 1.5f, 1.0f, 0.24f, 0.40f, 0, 0 };
 static plant_t plant;
 
 static void rotate(float R[3][3], const float w[3], float dt)
@@ -440,7 +441,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
             if (fixNow) {
                 nextFixT += 1.0f / plant.fixHz;
             }
-            visOn = visOn && t >= visBlockUntil;
+            visOn = visOn && t >= visBlockUntil && !(t >= plant.visGap0 && t < plant.visGap1);
         }
         if (fixNow) {                       // ~30 Hz vision, 100 ms late, 1 cm and 1 deg noise
             const float vx = co * s.p[0] - so * s.p[1], vy = so * s.p[0] + co * s.p[1];
@@ -947,14 +948,14 @@ static void testTakeoff(void)
 // zero-velocity update leaves the bias alone, and climbs at ~3 m/s^2 before anything sees it: the camera is 0.14-0.20 s late
 // (the board's fix_delay 0.15-0.24 s), the EKF task runs at 194 Hz, and the vision is lost above 1.5 m/s of climb until 1 s
 // after it. The EKF kept its height at 0.05 m while the quad flew into the ceiling (2.48 m); the KF followed the fixes.
-static bool hilTakeoffOk(const simLog_t *L)
+static bool hilTakeoffOk(const simLog_t *L, float maxFly, float maxErr)
 {
-    return L->altFs == 0 && L->altState == ALT_STATE_FLY && L->zTrueMax < 1.0f && L->zErrMax < 0.5f && L->tFly > 0.0f &&
-           L->tFly - L->tLift < 0.6f;
+    return L->altFs == 0 && L->altState == ALT_STATE_FLY && L->zTrueMax < 1.0f && L->zErrMax < maxErr && L->tFly > 0.0f &&
+           L->tFly - L->tLift < maxFly;
 }
 
 // n seeds of the HIL take-off at the true hover and EKF rate (0: the plant's); the worst of each metric
-static int hilTakeoffRuns(float hover, float ekfHz, int n, float *zMax, float *zErr, float *delay)
+static int hilTakeoffRunsEx(float hover, float ekfHz, float lat, float gap0, float maxFly, float maxErr, int n, float *zMax, float *zErr, float *delay)
 {
     int bad = 0;
     *zMax = *zErr = *delay = 0.0f;
@@ -967,9 +968,16 @@ static int hilTakeoffRuns(float hover, float ekfHz, int n, float *zMax, float *z
         if (ekfHz > 0.0f) {
             plant.ekfHz = ekfHz;
         }
+        if (lat > 0.0f) {
+            plant.fixLatency = lat;
+        }
+        if (gap0 > 0.0f) {
+            plant.visGap0 = gap0;
+            plant.visGap1 = gap0 + 0.5f;
+        }
         simLog_t L;
         simRun(POS_ATT_RATE, SC_TAKEOFF, &L, false);
-        bad += hilTakeoffOk(&L) ? 0 : 1;
+        bad += hilTakeoffOk(&L, maxFly, maxErr) ? 0 : 1;
         *zMax = fmaxf(*zMax, L.zTrueMax);
         *zErr = fmaxf(*zErr, L.zErrMax);
         *delay = fmaxf(*delay, L.tFly > 0.0f ? L.tFly - L.tLift : 9.0f);
@@ -977,6 +985,11 @@ static int hilTakeoffRuns(float hover, float ekfHz, int n, float *zMax, float *z
     unsetenv("POS_SEED");
     plant = PLANT_IDEAL;
     return bad;
+}
+
+static int hilTakeoffRuns(float hover, float ekfHz, int n, float *zMax, float *zErr, float *delay)
+{
+    return hilTakeoffRunsEx(hover, ekfHz, 0.0f, 0.0f, 0.6f, 0.5f, n, zMax, zErr, delay);
 }
 
 static void testTakeoffHil(void)
@@ -998,6 +1011,16 @@ static void testTakeoffHil(void)
         printf("   true hover %.2f: highest %.3f m, height error %.3f m, lift-off to FLY %.2f s\n", H[i], zMax, zErr, delay);
     }
     CHECK(bad == 0, "HIL take-off with the true hover 0.33 to 0.47 against the 0.40 guess");
+    // the board's worst: fixes 0.24 s old (fix_delay 0.15-0.24 s), true hover 0.35 (it left the floor at 0.36 thrust), and in the
+    // second run the camera sees nothing for 0.5 s from just before the lift-off, so the first fixes of the climb arrive in the
+    // climb. The unfixed EKF flew to 2.5 m and 5 m; the KF follows the fixes (0.85 m in the second)
+    bad = hilTakeoffRunsEx(0.35f, 0.0f, 0.24f, 0.0f, 0.6f, 0.5f, 4, &zMax, &zErr, &delay);
+    printf("   fixes 0.24 s old, true hover 0.35: highest %.3f m, height error %.3f m, lift-off to FLY %.2f s\n", zMax, zErr, delay);
+    CHECK(bad == 0, "HIL take-off, fixes 0.24 s old, true hover 0.35 against the 0.40 guess");
+    bad = hilTakeoffRunsEx(0.35f, 0.0f, 0.24f, 2.65f, 0.9f, 1.0f, 4, &zMax, &zErr, &delay);
+    printf("   ... and the first fixes only in the climb (0.5 s without vision from the lift-off): highest %.3f m, height error %.3f m, "
+           "lift-off to FLY %.2f s\n", zMax, zErr, delay);
+    CHECK(bad == 0, "HIL take-off, true hover 0.35, the first fixes arrive during the climb");
 #ifdef TEST_EKF
     if (ekfMode) {
         bad = 0;
@@ -1334,6 +1357,8 @@ static void plantSet(const char *kv, int *att)
     else if (!strcmp(k, "visholdoff")) plant.visLossHold = v;
     else if (!strcmp(k, "tkoz")) plant.tkoZ = v;
     else if (!strcmp(k, "fwhover")) plant.fwHover = v;
+    else if (!strcmp(k, "gap0")) plant.visGap0 = v;
+    else if (!strcmp(k, "gap1")) plant.visGap1 = v;
 }
 
 int main(int argc, char **argv)
