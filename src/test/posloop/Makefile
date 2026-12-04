@@ -16,6 +16,10 @@ test: test_pos_loop test_pos_loop_fastmath test_pos_loop_ekf test_pos_loop_ekf_f
 	./test_pos_loop_fastmath
 	./test_pos_loop_ekf
 	./test_pos_loop_ekf_fastmath
+	# the EKF task at 500 Hz and at its default rate, 1 kHz (two EKF steps per 2 ms step of the plant)
+	POS_EKF_HZ=500 ./test_pos_loop_ekf
+	POS_EKF_HZ=1000 ./test_pos_loop_ekf
+	POS_EKF_HZ=1000 ./test_pos_loop_ekf_fastmath
 
 test_pos_loop: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $(SRC) -lm

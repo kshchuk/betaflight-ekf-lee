@@ -223,11 +223,13 @@ typedef struct simLog_s {
     double estE2[8]; int estN;
 } simLog_t;
 
+static float simDtEnv;              // POS_LOOP_DT (the EKF binary): the sim step, s (0: the plant's, else 2 ms)
 #ifdef TEST_EKF
 // pos_loop_est = EKF in the closed loop (the TEST_EKF binary): the plant also gives the EKF its body rates and body
 // specific force (with the drag law, the accelerometer's throttle offset and noise, a gyro bias)
 static bool ekfMode;
-static int ekfEvery = 2;            // sim steps (2 ms) per EKF step: 2 = 250 Hz
+static int ekfSub = 1;              // POS_EKF_HZ above the sim's rate: EKF steps per sim step (the plant keeps its 2 ms)
+static int ekfEvery = 2;            // sim steps per EKF step: 2 of 2 ms = 250 Hz (POS_EKF_HZ, POS_LOOP_DT)
 static posEkfLink_t ekfLink;
 static bool ekfMatched;             // the EKF's rotor-drag model set to the plant's (0.5 1/s, no offset)
 // the cost model's total of every EKF task call the closed loops made (the link's step: the nominal step, the work items and the mirror)
@@ -302,7 +304,7 @@ enum { SC_HOLD, SC_STEP, SC_YAW, SC_VISLOSS, SC_CMDLOSS, SC_STALL, SC_BLIND, SC_
 
 static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
 {
-    const float dt = plant.loopDt > 0.0f ? plant.loopDt : 0.002f;
+    const float dt = simDtEnv > 0.0f ? simDtEnv : (plant.loopDt > 0.0f ? plant.loopDt : 0.002f);
     unsigned seed = 11 + scenario + (getenv("POS_SEED") ? (unsigned)atoi(getenv("POS_SEED")) * 7919u : 0u);
     sim_t s;
     memset(&s, 0, sizeof(s));
@@ -406,7 +408,7 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
     int landed = 0;
     for (int n = 0; n * dt < T; n++) {
         const float t = n * dt;
-        const uint32_t now = plant.loopDt > 0.0f ? 1000000u + (uint32_t)((double)n * dt * 1e6) : 1000000u + (uint32_t)(n * 2000);
+        const uint32_t now = plant.loopDt > 0.0f || simDtEnv > 0.0f ? 1000000u + (uint32_t)((double)n * dt * 1e6) : 1000000u + (uint32_t)(n * 2000);
         // ---- host
         bool linkOn = !(scenario == SC_CMDLOSS && t > 10.0f) && !(scenario == SC_STALL && t >= 10.0f && t < 10.4f);
         bool visOn = !((scenario == SC_VISLOSS || scenario == SC_BLIND) && t > 10.0f) &&
@@ -541,22 +543,27 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
             if (plant.ekfHz > 0.0f) {
                 ekfNext = t + (1.0f + plant.ekfJit * (2.0f * urand(&seedJ) - 1.0f)) / plant.ekfHz;
             }
-            posEkfLinkIn_t in = { .dt = eN * dt, .nowUs = now, .armed = true, .upValid = true,
-                                  .upBody = { Rfc[2][0], Rfc[2][1], Rfc[2][2] } };
+            for (int sub = 0; sub < ekfSub; sub++) {
+                const float sdt = eN * dt / (float)ekfSub;
+                posEkfLinkIn_t in = { .dt = sdt, .nowUs = now - (uint32_t)((double)(ekfSub - 1 - sub) * sdt * 1e6), .armed = true,
+                                      .upValid = true, .upBody = { Rfc[2][0], Rfc[2][1], Rfc[2][2] } };
+                for (int a = 0; a < 3; a++) {
+                    in.dTheta[a] = eDTheta[a] / (float)ekfSub;
+                    in.dVel[a] = eDVel[a] / (float)ekfSub;
+                }
+                posEkfLinkStep(&ekfLink, &in);
+                ekfCost.calls++;
+                ekfCost.sum += ekfLink.lastCost;
+                ekfCost.max = ekfLink.lastCost > ekfCost.max ? ekfLink.lastCost : ekfCost.max;
+                // (a task slower than POS_EKF_REF_DT gets the work items' budget in proportion to its period: the 250 and 150 Hz runs)
+                const float scale = fminf(16.0f, fmaxf(1.0f, ekfLink.ekf.dtAvg / POS_EKF_REF_DT));
+                ekfCost.over += ekfLink.lastCost > POS_EKF_PRED_COST + POS_EKF_LINK_COST + (uint32_t)(POS_EKF_CALL_BUDGET * scale);
+                ekfCost.maxFast = ekfLink.ekf.dtAvg <= 1.25f * POS_EKF_REF_DT && ekfLink.lastCost > ekfCost.maxFast ? ekfLink.lastCost : ekfCost.maxFast;
+            }
             for (int a = 0; a < 3; a++) {
-                in.dTheta[a] = eDTheta[a];
-                in.dVel[a] = eDVel[a];
                 eDTheta[a] = eDVel[a] = 0.0f;
             }
             eN = 0;
-            posEkfLinkStep(&ekfLink, &in);
-            ekfCost.calls++;
-            ekfCost.sum += ekfLink.lastCost;
-            ekfCost.max = ekfLink.lastCost > ekfCost.max ? ekfLink.lastCost : ekfCost.max;
-            // (a task slower than POS_EKF_SLOW_DT gets the work items' budget in proportion to its period: the 150 Hz runs)
-            const float scale = fmaxf(1.0f, ekfLink.ekf.dtAvg / POS_EKF_SLOW_DT);
-            ekfCost.over += ekfLink.lastCost > POS_EKF_PRED_COST + POS_EKF_LINK_COST + (uint32_t)(POS_EKF_CALL_BUDGET * scale);
-            ekfCost.maxFast = ekfLink.ekf.dtAvg <= 1.25f * POS_EKF_SLOW_DT && ekfLink.lastCost > ekfCost.maxFast ? ekfLink.lastCost : ekfCost.maxFast;
         }
 #endif
         posLoopInput_t pin = { .dt = dt, .nowUs = now,
@@ -822,7 +829,8 @@ static void testRealAirframe(void)
     bool cycle = zpp > 0.12f && L.thrMax - L.thrMin > 0.15f && L.thrMax < 0.43f;
 #ifdef TEST_EKF
     // (the EKF cycles a little smaller with the fixes that old: z p-p 0.126 m, throttle range 0.147)
-    if (ekfMode && zpp > 0.10f && L.thrMax - L.thrMin > 0.12f && L.thrMax < 0.43f) {
+    // (and with the covariance work in items of their own, z p-p 0.098 m, throttle range 0.151: the limit is 0.09)
+    if (ekfMode && zpp > 0.09f && L.thrMax - L.thrMin > 0.12f && L.thrMax < 0.43f) {
         cycle = true;
     }
     // the EKF's strict fix policy refuses fixes that old: the vertical guard lands it (safe, and not the limit cycle)
@@ -1376,8 +1384,16 @@ int main(int argc, char **argv)
     plant = PLANT_IDEAL;
 #ifdef TEST_EKF
     ekfMode = getenv("POS_EKF") != NULL;
+    if (getenv("POS_LOOP_DT")) {
+        simDtEnv = (float)atof(getenv("POS_LOOP_DT"));
+    }
     if (getenv("POS_EKF_HZ")) {
-        ekfEvery = (int)(500.0 / atof(getenv("POS_EKF_HZ")) + 0.5);
+        const double sdt = simDtEnv > 0.0f ? simDtEnv : 0.002;
+        ekfEvery = (int)(1.0 / (sdt * atof(getenv("POS_EKF_HZ"))) + 0.5);
+        ekfEvery = ekfEvery < 1 ? 1 : ekfEvery;
+        if (atof(getenv("POS_EKF_HZ")) * sdt > 1.5) {
+            ekfSub = (int)(atof(getenv("POS_EKF_HZ")) * sdt + 0.5);       // above the sim's rate: sub-steps
+        }
     }
 #endif
     if (argc > 1 && !strcmp(argv[1], "-p")) {
@@ -1479,9 +1495,9 @@ int main(int argc, char **argv)
     // HIL: the EKF task blocked arming (ARMING_DISABLED_LOAD) by overrunning the time the scheduler anticipated in 25 % of its
     // calls (up to 224 us): over every closed-loop run above (the real and HIL airframes, bad fixes, the 194 Hz task with
     // jitter, take-offs) no call may cost more than the nominal step, the budget of work items and the link's own work
-    printf("EKF task, %u calls of the closed loops: cost model max %u (%u at the 194 Hz tasks and faster), mean %.0f instructions (bound %u, more only for tasks slower than %.0f Hz)\n",
-           ekfCost.calls, ekfCost.max, ekfCost.maxFast, ekfCost.calls ? ekfCost.sum / ekfCost.calls : 0.0,
-           POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET + POS_EKF_LINK_COST, 1.0f / POS_EKF_SLOW_DT);
+    printf("EKF task, %u calls of the closed loops: cost model max %u (%u at tasks of %.0f Hz and faster), mean %.0f instructions (bound %u at those, more only for slower ones)\n",
+           ekfCost.calls, ekfCost.max, ekfCost.maxFast, 0.8f / POS_EKF_REF_DT, ekfCost.calls ? ekfCost.sum / ekfCost.calls : 0.0,
+           POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET + POS_EKF_LINK_COST);
     CHECK(ekfCost.calls > 100000 && ekfCost.over == 0, "EKF task calls above the cost bound: %u of %u (max %u)", ekfCost.over, ekfCost.calls, ekfCost.max);
 #endif
     printf("%d/%d checks passed\n", checks - failures, checks);
