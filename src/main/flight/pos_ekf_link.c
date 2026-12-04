@@ -34,7 +34,7 @@ static const float ACC_SIGN[3] = { 1.0f, 1.0f, 1.0f };
 
 static float maxf(float a, float b) { return a > b ? a : b; }
 
-void posEkfFromBetaflight(const float gyroDps[3], const float accMs2[3], float w[3], float f[3])
+EKF_FAST_CODE void posEkfFromBetaflight(const float gyroDps[3], const float accMs2[3], float w[3], float f[3])
 {
     for (int i = 0; i < 3; i++) {
         if (w && gyroDps) {
@@ -106,7 +106,7 @@ void posEkfParamsFromScaled(posEkfParams_t *p, const posEkfScaled_t *c)
 /* ------------------------------------------------------------------ mirror */
 
 // u' P_ba u and e_row' P u over the bias block (indices 9..11)
-static float biasVar(const posEkf_t *e, const float u[3])
+static EKF_FAST_CODE float biasVar(const posEkf_t *e, const float u[3])
 {
     float s = 0.0f;
     for (int i = 0; i < 3; i++) {
@@ -117,17 +117,17 @@ static float biasVar(const posEkf_t *e, const float u[3])
     return s;
 }
 
-static float biasCov(const posEkf_t *e, int row, const float u[3])
+static EKF_FAST_CODE float biasCov(const posEkf_t *e, int row, const float u[3])
 {
     return u[0] * e->P[row][9] + u[1] * e->P[row][10] + u[2] * e->P[row][11];
 }
 
-static uint8_t sat8(int v)
+static EKF_FAST_CODE uint8_t sat8(int v)
 {
     return (uint8_t)(v > 255 ? 255 : v);
 }
 
-static void mirror(posEkfLink_t *l)
+static EKF_FAST_CODE void mirror(posEkfLink_t *l)
 {
     const posEkf_t *e = &l->ekf;
     float R[3][3];
@@ -205,7 +205,7 @@ static void mirror(posEkfLink_t *l)
 /* ------------------------------------------------------- the loops' writes */
 
 // the vertical channel's own refusals (its pre-checks book them on the mirror): the EKF channel never saw those fixes
-static void absorbRefusals(posEkfLink_t *l)
+static EKF_FAST_CODE void absorbRefusals(posEkfLink_t *l)
 {
     const altLoopEst_t *z = &l->alt->est;
     const uint16_t dRej = (uint16_t)(z->rejected - l->mir.zRej);
@@ -218,7 +218,7 @@ static void absorbRefusals(posEkfLink_t *l)
     l->mir.zRun = z->rejectRun;
 }
 
-static void syncWrites(posEkfLink_t *l)
+static EKF_FAST_CODE void syncWrites(posEkfLink_t *l)
 {
     const altLoopEst_t *z = &l->alt->est;
     const float dz = z->x[0] - l->mir.zx[0];
@@ -256,7 +256,7 @@ static void syncWrites(posEkfLink_t *l)
 
 // the vertical pre-checks ran in altLoopCoreFix: from posLoopCoreFix only note that z may go along; a height-only
 // fix (MSP2_ALT_LOOP) goes into the EKF's queue as it is (its result arrives within a few steps)
-static bool zFix(void *ctx, float zMeas, uint32_t captureUs, float sigma, uint32_t nowUs)
+static EKF_FAST_CODE bool zFix(void *ctx, float zMeas, uint32_t captureUs, float sigma, uint32_t nowUs)
 {
     posEkfLink_t *l = ctx;
     if (l->batch) {
@@ -269,7 +269,7 @@ static bool zFix(void *ctx, float zMeas, uint32_t captureUs, float sigma, uint32
     return false;
 }
 
-static void posFix(void *ctx, altLoopCore_t *alt, const float pos[3], bool hasYaw, float yaw, uint32_t captureUs,
+static EKF_FAST_CODE void posFix(void *ctx, altLoopCore_t *alt, const float pos[3], bool hasYaw, float yaw, uint32_t captureUs,
                    float sigma, uint32_t nowUs)
 {
     posEkfLink_t *l = ctx;
@@ -295,7 +295,7 @@ static void posFix(void *ctx, altLoopCore_t *alt, const float pos[3], bool hasYa
 
 /* -------------------------------------------------------------------- step */
 
-void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *in, posEkfInput_t *u)
+EKF_FAST_CODE void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *in, posEkfInput_t *u)
 {
     const altLoopCore_t *a = l->alt;
     const posLoopCore_t *pc = l->pos;
@@ -329,7 +329,7 @@ void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *in, posEkfInpu
     u->zuptKeepBias = a->state == ALT_STATE_TAKEOFF && a->thrOut > a->p.zuptBiasFrac * a->hover.thr;
 }
 
-void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in)
+EKF_FAST_CODE void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in)
 {
     posEkfInput_t u;
     syncWrites(l);

@@ -101,7 +101,7 @@ void posEkfProfReset(void)
     posEkfProfWorstCost = 0;
 }
 
-static void profTaskEnd(uint32_t t0, const posEkf_t *e)
+static EKF_FAST_CODE void profTaskEnd(uint32_t t0, const posEkf_t *e)
 {
     const uint32_t now = getCycleCounter();
     posEkfProfAdd(POS_EKF_PROF_LINK_POST, now - posEkfProfT0);
@@ -143,13 +143,13 @@ bool posEkfIsActive(void)
     return active;
 }
 
-uint16_t posEkfRateHz(void)
+EKF_FAST_CODE uint16_t posEkfRateHz(void)
 {
     return constrain(posEkfConfig()->rateHz, 50, 1000);
 }
 
 // every PID loop: the filtered gyro
-void posEkfGyroSample(const float gyroDps[3])
+EKF_FAST_CODE void posEkfGyroSample(const float gyroDps[3])
 {
     if (!active) {
         return;
@@ -161,7 +161,7 @@ void posEkfGyroSample(const float gyroDps[3])
 }
 
 // every accelerometer sample (1 kHz): calibrated and aligned, before Betaflight's low-pass; m/s^2 in the sensor frame
-void posEkfAccSample(const float accADC[3], uint16_t acc1G)
+EKF_FAST_CODE void posEkfAccSample(const float accADC[3], uint16_t acc1G)
 {
     if (!active) {
         return;
@@ -173,7 +173,7 @@ void posEkfAccSample(const float accADC[3], uint16_t acc1G)
     accCount++;
 }
 
-void posEkfTask(timeUs_t currentTimeUs)
+EKF_FAST_CODE void posEkfTask(timeUs_t currentTimeUs)
 {
     if (!active) {
         return;

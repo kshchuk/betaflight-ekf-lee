@@ -79,7 +79,7 @@ static inline float maxf(float a, float b) { return a > b ? a : b; }
 static inline float minf(float a, float b) { return a < b ? a : b; }
 static inline uint32_t minu(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
-static float wrapPi(float a)
+static EKF_FAST_CODE float wrapPi(float a)
 {
     if (!(fabsf(a) < 1000.0f)) {
         return 0.0f;
@@ -95,7 +95,7 @@ static float wrapPi(float a)
 
 // ------------------------------------------------------------------------------------------------ quaternions
 
-static inline void qMul(const float a[4], const float b[4], float o[4])
+static inline EKF_FAST_CODE void qMul(const float a[4], const float b[4], float o[4])
 {
     o[0] = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3];
     o[1] = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2];
@@ -104,7 +104,7 @@ static inline void qMul(const float a[4], const float b[4], float o[4])
 }
 
 // the unit quaternion of a rotation vector: the half-angle series for the small steps, libm only beyond ~1 rad
-static inline void qExp(const float v[3], float o[4])
+static inline EKF_FAST_CODE void qExp(const float v[3], float o[4])
 {
     const float t2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
     float c, s;
@@ -122,7 +122,7 @@ static inline void qExp(const float v[3], float o[4])
     o[3] = s * v[2];
 }
 
-static void qNormalise(float q[4])
+static EKF_FAST_CODE void qNormalise(float q[4])
 {
     const float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     if (n2 > 1e-12f) {
@@ -133,7 +133,7 @@ static void qNormalise(float q[4])
     }
 }
 
-static inline void qToR(const float q[4], float R[3][3])
+static inline EKF_FAST_CODE void qToR(const float q[4], float R[3][3])
 {
     const float w = q[0], x = q[1], y = q[2], z = q[3];
     const float xx = x * x, yy = y * y, zz = z * z;
@@ -181,11 +181,10 @@ static inline __attribute__((always_inline)) void applyF(const ekfStep_t *s, con
 
 // P = F P F^T, block-sparse, in two halves: G = F P column by column (P is symmetric: its row c is its column c), then the
 // rows of G F^T = F applied to G's rows; only the upper triangle is computed (rows 9..14 of F are the identity)
-static void covPredictG(const float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp, float G[9][POS_EKF_N])
+static EKF_FAST_CODE void covPredictG(const float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp, float G[9][POS_EKF_N])
 {
     const ekfStep_t s = *sp;
     float y[9];
-#pragma GCC unroll 15
     for (int c = 0; c < POS_EKF_N; c++) {
         applyF(&s, P[c], y, true);
         for (int r = 0; r < 9; r++) {
@@ -194,11 +193,10 @@ static void covPredictG(const float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp
     }
 }
 
-static void covPredictRows(float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp, float G[9][POS_EKF_N])
+static EKF_FAST_CODE void covPredictRows(float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp, float G[9][POS_EKF_N])
 {
     const ekfStep_t s = *sp;
     float y[9];
-#pragma GCC unroll 9
     for (int r = 0; r < 9; r++) {
         applyF(&s, G[r], y, r < 3);
         // the upper triangle of row r, each entry also to its mirror (rows above wrote the lower part of this block)
@@ -221,7 +219,7 @@ static inline uint32_t fbits(float x)
     return u;
 }
 
-static void covClamp(posEkf_t *e)
+static EKF_FAST_CODE void covClamp(posEkf_t *e)
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(POS_EKF_PROF_COVCLAMP);
@@ -258,7 +256,7 @@ static void covClamp(posEkf_t *e)
 }
 
 // zero the correlations of state i (its variance stays)
-static void zeroCross(float P[POS_EKF_N][POS_EKF_N], int i)
+static EKF_FAST_CODE void zeroCross(float P[POS_EKF_N][POS_EKF_N], int i)
 {
     for (int j = 0; j < POS_EKF_N; j++) {
         if (j != i) {
@@ -272,7 +270,7 @@ static void zeroCross(float P[POS_EKF_N][POS_EKF_N], int i)
 // the stored past (position, heading correction) of the newest histNew entries is corrected at once, the older ones
 // lazily: a correction (dp, dv, c, dpsi) made tau after histRefUs moves the entry s before histRefUs by
 // dp - (tau + s) dv - (tau + s)^2 c / 2, a quadratic in s whose coefficients just add up until the flush
-static void histFlush(posEkf_t *e)
+static __attribute__((noinline)) EKF_FAST_CODE void histFlush(posEkf_t *e)
 {
     if (e->histDirty) {
         const int nNewF = e->histNew < e->histCount ? e->histNew : e->histCount;
@@ -299,7 +297,7 @@ static void histFlush(posEkf_t *e)
     e->histNew = 0;
 }
 
-static void histPush(posEkf_t *e)
+static EKF_FAST_CODE void histPush(posEkf_t *e)
 {
     const int k = (e->histHead + 1) & HIST_MASK;
     e->histHead = (uint16_t)k;
@@ -317,7 +315,7 @@ static void histPush(posEkf_t *e)
 }
 
 // entry k with every correction made so far (position, heading correction)
-static void histGet(const posEkf_t *e, int k, float p[3], float *psiCorr)
+static EKF_FAST_CODE void histGet(const posEkf_t *e, int k, float p[3], float *psiCorr)
 {
     memcpy(p, e->histP[k], 3 * sizeof(float));
     *psiCorr = e->histPsi[k];
@@ -331,7 +329,7 @@ static void histGet(const posEkf_t *e, int k, float p[3], float *psiCorr)
 }
 
 // the past follows an injected correction made now (lastUs): dp - T dv - T^2/2 c at age T
-static void histCorrect(posEkf_t *e, const float dp[3], const float dv[3], const float c[3], float dpsi)
+static __attribute__((noinline)) EKF_FAST_CODE void histCorrect(posEkf_t *e, const float dp[3], const float dv[3], const float c[3], float dpsi)
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(POS_EKF_PROF_HISTCORR);
@@ -366,7 +364,7 @@ typedef struct {
     bool toNow;             // the segment ends at the present state
 } cap_t;
 
-static bool capLocate(const posEkf_t *e, uint32_t captureUs, uint32_t arrivalUs, cap_t *c)
+static EKF_FAST_CODE bool capLocate(const posEkf_t *e, uint32_t captureUs, uint32_t arrivalUs, cap_t *c)
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(POS_EKF_PROF_CAP);
@@ -412,7 +410,7 @@ static bool capLocate(const posEkf_t *e, uint32_t captureUs, uint32_t arrivalUs,
     return true;
 }
 
-static void capPos(const posEkf_t *e, const cap_t *c, float pc[3])
+static EKF_FAST_CODE void capPos(const posEkf_t *e, const cap_t *c, float pc[3])
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(POS_EKF_PROF_CAP);
@@ -435,7 +433,7 @@ static void capPos(const posEkf_t *e, const cap_t *c, float pc[3])
 
 // the heading at the capture time (libm: heading fixes only): the body x axis (cos, sin) of the segment's ends
 // interpolated, one atan2f, plus the interpolated correction
-static float capPsi(const posEkf_t *e, const cap_t *c)
+static EKF_FAST_CODE float capPsi(const posEkf_t *e, const cap_t *c)
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(POS_EKF_PROF_CAP);
@@ -488,7 +486,7 @@ static inline float hDot(const hRow_t *H, const float *x)
 static void pFlush(posEkf_t *e);
 static void xyfFuse(posEkf_t *e);
 
-static inline void pHt(posEkf_t *e, const hRow_t *H, float h[POS_EKF_N])
+static __attribute__((noinline)) EKF_FAST_CODE void pHt(posEkf_t *e, const hRow_t *H, float h[POS_EKF_N])
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(POS_EKF_PROF_PHT);
@@ -518,7 +516,7 @@ static inline void pHt(posEkf_t *e, const hRow_t *H, float h[POS_EKF_N])
 // over a sequence of updates; the innovation seen by this one is y - H dx. gate2 > 0: refuse when it exceeds gate2 S
 // (nothing is changed then). freeze: bit i set leaves state i alone (Schmidt-consider: its gain is zero, the
 // covariance update stays the general form that is valid for any gain).
-static bool scalarFuseH(posEkf_t *e, const hRow_t *H, const float h[POS_EKF_N], float y, float Rm, float gate2,
+static __attribute__((noinline)) EKF_FAST_CODE bool scalarFuseH(posEkf_t *e, const hRow_t *H, const float h[POS_EKF_N], float y, float Rm, float gate2,
                         uint16_t freeze, float dx[POS_EKF_N], float *nis)
 {
 #ifdef USE_POS_EKF_PROF
@@ -558,7 +556,7 @@ static bool scalarFuseH(posEkf_t *e, const hRow_t *H, const float h[POS_EKF_N], 
     return true;
 }
 
-static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float gate2, uint16_t freeze,
+static EKF_FAST_CODE bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float gate2, uint16_t freeze,
                        float dx[POS_EKF_N], float *nis)
 {
     float h[POS_EKF_N];
@@ -568,7 +566,7 @@ static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float ga
 
 // two independent scalar measurements of the same noise Rm at once (x and y of a position fix): the same update as
 // two sequential scalar ones, with the 2x2 innovation covariance S, K = h S^-1, P <- P - K h', in one pass over P
-static bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], const hRow_t *H1, const float h1[POS_EKF_N],
+static __attribute__((noinline)) EKF_FAST_CODE bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], const hRow_t *H1, const float h1[POS_EKF_N],
                   const float y[2], float Rm, uint16_t freeze, float dx[POS_EKF_N])
 {
 #ifdef USE_POS_EKF_PROF
@@ -612,7 +610,7 @@ static bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], cons
 
 // the deferred covariance update: P <- P - K h' (one triangle, mirrored as it is written); a state in freeze is
 // Schmidt-consider, its row P_ij - h_i K_j keeps its variance
-static void pRun(posEkf_t *e)
+static __attribute__((noinline)) EKF_FAST_CODE void pRun(posEkf_t *e)
 {
     ekfRank_t *u = &e->pu;
     float *P = &e->P[0][0];
@@ -665,7 +663,7 @@ static void pRun(posEkf_t *e)
 }
 
 // inject dx into the nominal state (p, v, q left-multiplied by Exp(dth), biases clamped) and carry it into the past
-static void applyCorrection(posEkf_t *e, const float dx[POS_EKF_N])
+static __attribute__((noinline)) EKF_FAST_CODE void applyCorrection(posEkf_t *e, const float dx[POS_EKF_N])
 {
     const posEkfParams_t *prm = &e->p;
     const float *th = dx + ITH, *rf = e->rfMean;
@@ -703,7 +701,7 @@ static void applyCorrection(posEkf_t *e, const float dx[POS_EKF_N])
 }
 
 // the state correction of a scalar / 2x2 update is an item of its own (the next one after the gain): its dx waits here
-static void corrDefer(posEkf_t *e, const float dx[POS_EKF_N])
+static EKF_FAST_CODE void corrDefer(posEkf_t *e, const float dx[POS_EKF_N])
 {
     if (e->corrPend) {
         applyCorrection(e, e->corrDx);
@@ -713,7 +711,7 @@ static void corrDefer(posEkf_t *e, const float dx[POS_EKF_N])
 }
 
 // turn the heading to psi + delta (about the world z axis); the heading's own uncertainty restarts
-static void setHeading(posEkf_t *e, float delta)
+static EKF_COLD void setHeading(posEkf_t *e, float delta)
 {
     const float qz[4] = { cosf(0.5f * delta), 0.0f, 0.0f, sinf(0.5f * delta) };
     float q[4];
@@ -731,7 +729,7 @@ static void setHeading(posEkf_t *e, float delta)
     e->P[ITH + 2][ITH + 2] = sq(e->p.yawSigma);
 }
 
-static void restartVelXY(posEkf_t *e)
+static EKF_COLD void restartVelXY(posEkf_t *e)
 {
     for (int a = 0; a < 2; a++) {
         e->vel[a] = 0.0f;
@@ -898,7 +896,7 @@ void posEkfZeroHorizontalVelocity(posEkf_t *e)
 // drag: the body x and y specific force of a quad with props is -k v_body (+ bias and offset): a pseudo-measurement
 // of the velocity (through the attitude) and of the accelerometer bias. Both axes at once (one 2x2 consider update), or
 // the one that is within the innovation limit.
-static void dragItem(posEkf_t *e)
+static __attribute__((noinline)) EKF_FAST_CODE void dragItem(posEkf_t *e)
 {
     const posEkfParams_t *prm = &e->p;
     e->dragPend = false;
@@ -972,7 +970,7 @@ static void dragItem(posEkf_t *e)
 }
 
 // turn the attitude so that the measured body up vector is up (heading untouched); the tilt starts again with sigma
-static void alignTilt(posEkf_t *e, const float fm[3], float fn, float sigma)
+static EKF_COLD void alignTilt(posEkf_t *e, const float fm[3], float fn, float sigma)
 {
     const float k = 1.0f / fn;
     const float ub[3] = { fm[0] * k, fm[1] * k, fm[2] * k };
@@ -1000,7 +998,7 @@ static void alignTilt(posEkf_t *e, const float fm[3], float fn, float sigma)
 // the tilt anchored to Betaflight's attitude (a complementary filter on the same IMU: its tilt does not drift off the way
 // a bad drag or vision episode can pull this one): the body up vector R' e3 against Betaflight's, two scalar updates
 // on dth_x, dth_y as one 2x2 gated update, or a hard reset of the tilt when they differ by tiltResetMax
-static void tiltRefItem(posEkf_t *e)
+static __attribute__((noinline)) EKF_FAST_CODE void tiltRefItem(posEkf_t *e)
 {
     const posEkfParams_t *prm = &e->p;
     e->tiltPend = false;
@@ -1060,7 +1058,7 @@ static void tiltRefItem(posEkf_t *e)
 // an impact (a hop, a landing, a collision): what the estimate knew of the velocity, and of where it is horizontally, is
 // doubted. The variances are opened, their correlations dropped, and the fix channels' budgets restart; for 0.5 s the
 // xy gate has no strict cap, step check or dp clamp (z keeps its absolute cap)
-static void impactItem(posEkf_t *e)
+static EKF_COLD void impactItem(posEkf_t *e)
 {
     e->impactPend = false;
     for (int a = 0; a < 2; a++) {
@@ -1083,7 +1081,7 @@ static void impactItem(posEkf_t *e)
 
 // on the ground: one of zero velocity x/y/z, zero rotation rate x/y/z, gravity direction x/y per window; the
 // rate and gravity ones only when disarmed and still
-static void groundItem(posEkf_t *e)
+static EKF_COLD void groundItem(posEkf_t *e)
 {
     const posEkfParams_t *prm = &e->p;
     e->gndPend = false;
@@ -1139,7 +1137,7 @@ static void groundItem(posEkf_t *e)
 }
 
 // the window sums of the drag / ground updates: at the end of a window the pending scalar is armed
-static void windowAccum(posEkf_t *e, const posEkfInput_t *in)
+static __attribute__((noinline)) EKF_FAST_CODE void windowAccum(posEkf_t *e, const posEkfInput_t *in)
 {
     const posEkfParams_t *prm = &e->p;
     const uint8_t mode = in->onGround ? 1 : (in->airborne ? 2 : 0);
@@ -1232,7 +1230,7 @@ static float fixBudget(const posEkfParams_t *prm, float gateVel, float T)
 }
 
 // dp_i(tc) = dp_i - D dv_i - D^2/2 ([Rf]x dth + R dba)_i
-static void buildHpos(const posEkf_t *e, int i, float D, hRow_t *H)
+static EKF_FAST_CODE void buildHpos(const posEkf_t *e, int i, float D, hRow_t *H)
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(POS_EKF_PROF_BUILDH);
@@ -1259,7 +1257,7 @@ static void buildHpos(const posEkf_t *e, int i, float D, hRow_t *H)
 }
 
 // dpsi = dth_z - b_z (b_x dth_x + b_y dth_y) / (b_x^2 + b_y^2), b = body x axis in W; dth(tc) = dth + D R dbg
-static void buildHyaw(const posEkf_t *e, float D, hRow_t *H)
+static EKF_FAST_CODE void buildHyaw(const posEkf_t *e, float D, hRow_t *H)
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(POS_EKF_PROF_BUILDH);
@@ -1283,7 +1281,7 @@ static void buildHyaw(const posEkf_t *e, float D, hRow_t *H)
 }
 
 // the refused run's innovations per axis: running sums of tau = capture time since the run began, y, tau y, y^2
-static void runAdd(posEkfChan_t *ch, const int *ax, int n, const float *y, uint32_t captureUs)
+static EKF_FAST_CODE void runAdd(posEkfChan_t *ch, const int *ax, int n, const float *y, uint32_t captureUs)
 {
     if (ch->rejectRun == 0) {
         ch->runCap0Us = captureUs;
@@ -1305,7 +1303,7 @@ static void runAdd(posEkfChan_t *ch, const int *ax, int n, const float *y, uint3
 
 // strict re-anchor: the run (and this fix) as a line y(t) = a + b (t - t_now) per axis; true when it is smooth
 // (rms about the line, slope) and the offset a is small, or smaller than reanchorMaxLong after a long run
-static bool runFit(const posEkfChan_t *ch, const posEkfParams_t *prm, const int *ax, int n, const float *y,
+static EKF_COLD bool runFit(const posEkfChan_t *ch, const posEkfParams_t *prm, const int *ax, int n, const float *y,
                    uint32_t captureUs, float aOut[2], float bOut[2])
 {
     const float tau = (int32_t)(captureUs - ch->runCap0Us) * 1e-6f;
@@ -1336,7 +1334,7 @@ static bool runFit(const posEkfChan_t *ch, const posEkfParams_t *prm, const int 
 // the policy of a channel's fix (axes ax[0..n-1]): first fix and resets take the position, otherwise the gate. Strict
 // (in flight, settled): a floor and a cap on the gate's variance, a check of the step from the previous fix's
 // innovation, a re-anchor only for a run that is a smooth line (runFit)
-static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool strictFlag, float gateVel, float gateSigmas,
+static __attribute__((noinline)) EKF_FAST_CODE int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool strictFlag, float gateVel, float gateSigmas,
                       const float pos[3], const float pc[3], float D, float Rn, float Rd, uint32_t captureUs,
                       uint32_t arrivalUs, hRow_t Hout[2], float hout[2][POS_EKF_N])
 {
@@ -1488,7 +1486,7 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
 }
 
 // the oldest slot is done: the queue is a ring, first in, first out
-static void fixFinish(posEkf_t *e)
+static EKF_FAST_CODE void fixFinish(posEkf_t *e)
 {
     posEkfFixSlot_t *f = &e->fq[e->fqHead];
     e->lastFixFlags = f->mask;
@@ -1499,7 +1497,7 @@ static void fixFinish(posEkf_t *e)
 }
 
 // the stage after `from` that has something to do (the slot is complete when there is none: stage FS_END)
-static void fixAdvance(posEkfFixSlot_t *f, int from)
+static EKF_FAST_CODE void fixAdvance(posEkfFixSlot_t *f, int from)
 {
     int s = from + 1;
     for (; s < FS_END; s++) {
@@ -1528,7 +1526,7 @@ static inline float clampApplied(float *applied, float d, float lim)
     return out;
 }
 
-static void clampFix(const posEkfParams_t *prm, posEkfFixSlot_t *f, float dx[POS_EKF_N], bool noDp)
+static EKF_FAST_CODE void clampFix(const posEkfParams_t *prm, posEkfFixSlot_t *f, float dx[POS_EKF_N], bool noDp)
 {
     for (int i = 0; i < 3; i++) {
         if (!noDp && dx[IP + i] != 0.0f && prm->dpFixMax > 0.0f) {
@@ -1545,7 +1543,7 @@ static void clampFix(const posEkfParams_t *prm, posEkfFixSlot_t *f, float dx[POS
 
 // one position axis of a fix passed the gate: the scalar update (h = P H' known from the gate, or computed) and its
 // injection
-static void fixPosScalar(posEkf_t *e, posEkfFixSlot_t *f, int axis, const float pc[3], const hRow_t *H,
+static EKF_FAST_CODE void fixPosScalar(posEkf_t *e, posEkfFixSlot_t *f, int axis, const float pc[3], const hRow_t *H,
                          const float *h, float Rd, bool strict)
 {
     float dx[POS_EKF_N];
@@ -1562,7 +1560,7 @@ static void fixPosScalar(posEkf_t *e, posEkfFixSlot_t *f, int axis, const float 
 }
 
 // the oldest fix has run a stage: on to the next one, or complete (when its covariance update and correction have run)
-static void fixStageDone(posEkf_t *e)
+static EKF_FAST_CODE void fixStageDone(posEkf_t *e)
 {
     posEkfFixSlot_t *f = &e->fq[e->fqHead];
     fixAdvance(f, f->stage);
@@ -1576,7 +1574,7 @@ static void fixStageDone(posEkf_t *e)
 }
 
 // the second half of the xy update: the 2x2 gain, the clamps and the counters; P and the correction follow as items
-static void xyfFuse(posEkf_t *e)
+static __attribute__((noinline)) EKF_FAST_CODE void xyfFuse(posEkf_t *e)
 {
     posEkfFixSlot_t *f = &e->fq[e->fqHead];
     posEkfChan_t *ch = &e->xy;
@@ -1597,7 +1595,7 @@ static void xyfFuse(posEkf_t *e)
 }
 
 // one stage of the oldest queued fix (slot 0)
-static void fixStage(posEkf_t *e)
+static __attribute__((noinline)) EKF_FAST_CODE void fixStage(posEkf_t *e)
 {
     posEkfFixSlot_t *f = &e->fq[e->fqHead];
     const posEkfParams_t *prm = &e->p;
@@ -1713,7 +1711,7 @@ static void fixStage(posEkf_t *e)
     fixStageDone(e);
 }
 
-bool posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool hasYaw, float yaw,
+EKF_FAST_CODE bool posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool hasYaw, float yaw,
                    uint32_t captureUs, float sigma, uint32_t nowUs)
 {
 #ifdef USE_POS_EKF_PROF
@@ -1756,7 +1754,7 @@ uint8_t posEkfFixPending(const posEkf_t *e)
 
 // the covariance step of the block of predicts since the last one, and the history entry: first half (G = F P, the
 // block's sums are taken and the next block starts)
-static void covStage1(posEkf_t *e)
+static __attribute__((noinline)) EKF_FAST_CODE void covStage1(posEkf_t *e)
 {
     ekfCovSnap_t *s = &e->cov;
     ekfStep_t st;
@@ -1778,7 +1776,7 @@ static void covStage1(posEkf_t *e)
 }
 
 // second half: P = G F' and the process noise of the block
-static void covStage2(posEkf_t *e)
+static __attribute__((noinline)) EKF_FAST_CODE void covStage2(posEkf_t *e)
 {
     const posEkfParams_t *prm = &e->p;
     const ekfCovSnap_t *s = &e->cov;
@@ -1805,7 +1803,7 @@ static void covStage2(posEkf_t *e)
 }
 
 // P with the covariance step and the measurement update that are deferred applied (whatever reads or writes P calls it)
-static void pFlush(posEkf_t *e)
+static __attribute__((noinline)) EKF_FAST_CODE void pFlush(posEkf_t *e)
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(posEkfProfInItem ? POS_EKF_PROF_NONE : POS_EKF_PROF_PFLUSH_EXT);
@@ -1825,7 +1823,7 @@ static void pFlush(posEkf_t *e)
     }
 }
 
-void posEkfSyncCov(posEkf_t *e)
+EKF_FAST_CODE void posEkfSyncCov(posEkf_t *e)
 {
     pFlush(e);
 }
@@ -1840,13 +1838,13 @@ static const uint16_t itemCost[POS_EKF_ITEM_N] = {
 };
 #define COST_PU2 2000          // the covariance update of a 2x2 measurement (xy fix, drag, anchor)
 
-static uint32_t costOf(const posEkf_t *e, int item)
+static EKF_FAST_CODE uint32_t costOf(const posEkf_t *e, int item)
 {
     return item == POS_EKF_ITEM_PU && e->pu.n == 2 ? COST_PU2 : itemCost[item];
 }
 
 // a fix that has run its last stage waits until its covariance update has run
-static void fixSettle(posEkf_t *e)
+static EKF_FAST_CODE void fixSettle(posEkf_t *e)
 {
     if (e->fixWait && !e->pu.n && !e->corrPend) {
         e->fixWait = false;
@@ -1854,7 +1852,7 @@ static void fixSettle(posEkf_t *e)
     }
 }
 
-static int fixItem(const posEkf_t *e)
+static EKF_FAST_CODE int fixItem(const posEkf_t *e)
 {
     switch (e->fq[e->fqHead].stage) {
     case FS_YAW: return POS_EKF_ITEM_YAW;
@@ -1866,7 +1864,7 @@ static int fixItem(const posEkf_t *e)
 
 // the item to run next: the half-done covariance step, the deferred update, the next covariance step, an impact, the flush
 // when it is overdue, the oldest fix's next stage, the flush, the anchor, drag, ground
-static int nextItem(posEkf_t *e)
+static EKF_FAST_CODE int nextItem(posEkf_t *e)
 {
     fixSettle(e);
     const bool flushDue = e->histNew >= POS_EKF_HIST_FLUSH;
@@ -1907,7 +1905,7 @@ static int nextItem(posEkf_t *e)
     return aux;
 }
 
-static void runItem(posEkf_t *e, int item)
+static EKF_FAST_CODE void runItem(posEkf_t *e, int item)
 {
 #ifdef USE_POS_EKF_PROF
     POS_EKF_PROF_SCOPE(POS_EKF_PROF_ITEM0 + item);
@@ -1930,7 +1928,7 @@ static void runItem(posEkf_t *e, int item)
     }
 }
 
-void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
+EKF_FAST_CODE void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
 {
 #ifdef USE_POS_EKF_PROF
     const uint32_t profT0 = getCycleCounter();

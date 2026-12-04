@@ -319,6 +319,14 @@ endif
 SPEED_OPTIMISED_SRC := ""
 SIZE_OPTIMISED_SRC  := ""
 
+# The position EKF's task, link and filter: -Ofast (FMA contraction, no divisions or square roots in the loops)
+ifneq ($(filter USE_POS_LOOP,$(OPTIONS))$(findstring -DUSE_POS_LOOP,$(EXTRA_FLAGS)),)
+SPEED_OPTIMISED_SRC := $(SPEED_OPTIMISED_SRC) \
+            flight/pos_ekf.c \
+            flight/pos_ekf_link.c \
+            flight/pos_ekf_core.c
+endif
+
 SPEED_OPTIMISED_SRC := $(SPEED_OPTIMISED_SRC) \
             common/encoding.c \
             common/filter.c \

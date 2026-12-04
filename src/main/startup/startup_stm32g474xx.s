@@ -81,7 +81,24 @@ LoopCopyDataInit:
   adds r4, r0, r3
   cmp r4, r1
   bcc CopyDataInit
-  
+
+/* Copy the .ccm_code section (code that runs from the CCM SRAM, EKF_FAST_CODE) from flash: before any of it can run */
+  ldr r0, =_sccm_code
+  ldr r1, =_eccm_code
+  ldr r2, =_siccm_code
+  movs r3, #0
+  b	LoopCopyCcmCode
+
+CopyCcmCode:
+  ldr r4, [r2, r3]
+  str r4, [r0, r3]
+  adds r3, r3, #4
+
+LoopCopyCcmCode:
+  adds r4, r0, r3
+  cmp r4, r1
+  bcc CopyCcmCode
+
 /* Zero fill the bss segment. */
   ldr r2, =_sbss
   ldr r4, =_ebss

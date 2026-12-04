@@ -101,6 +101,21 @@
 #include <stdint.h>
 
 #define POS_EKF_N               15
+
+// The hot path of the filter runs from the CCM SRAM on the STM32G4 firmware (zero wait states, the code bus; flash has several):
+// section .ccm_code of src/link/stm32_flash_g474.ld, copied by the startup before main. Empty elsewhere (host tests, bench).
+// rare, big code: out of line and in flash
+#ifndef EKF_COLD
+#define EKF_COLD                __attribute__((noinline, cold))
+#endif
+
+#ifndef EKF_FAST_CODE
+#if defined(STM32G474xx) && !defined(POS_EKF_HOST)
+#define EKF_FAST_CODE           __attribute__((section(".ccm_code")))
+#else
+#define EKF_FAST_CODE
+#endif
+#endif
 // The scheduling is by time, not by predicts, so a task that runs slower than 250 Hz keeps the same behaviour:
 #define POS_EKF_COV_DT          0.014f  // s of predicts per covariance step (and per stored history entry): 4 predicts at 250 Hz
 #define POS_EKF_STEP_DT         0.004f  // s: the predict period the per-call work is sized for (n items = dt / this, 1..3)

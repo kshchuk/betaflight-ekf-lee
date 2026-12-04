@@ -134,6 +134,19 @@ SECTIONS
     _edata = .;        /* define a global symbol at data end */
   } >RAM AT> FLASH1
 
+  /* Code that runs from the CCM SRAM (zero wait states, the I-bus alias at 0x10001000): loaded after .data, copied by the
+     startup code before main (EKF_FAST_CODE, section ".ccm_code") */
+  _siccm_code = LOADADDR(.ccm_code);
+  .ccm_code : ALIGN(4)
+  {
+    . = ALIGN(4);
+    _sccm_code = .;
+    *(.ccm_code)
+    *(.ccm_code.*)
+    . = ALIGN(4);
+    _eccm_code = .;
+  } >CCM_CODE AT> FLASH1
+
   /* Uninitialized data section */
   . = ALIGN(4);
   .bss (NOLOAD) :
