@@ -1,2 +1,4 @@
 bench.elf
 bench.out
+bench_link.elf
+bench_link.out

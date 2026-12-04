@@ -296,7 +296,7 @@ void posEkfLinkInput(const posEkfLink_t *l, const posEkfLinkIn_t *in, posEkfInpu
 {
     const altLoopCore_t *a = l->alt;
     const posLoopCore_t *pc = l->pos;
-    memset(u, 0, sizeof(*u));
+    // (every field is set below: no memset, newlib's is a byte loop of ~400 instructions for this struct)
     u->dt = in->dt;
     u->nowUs = in->nowUs;
     for (int i = 0; i < 3; i++) {
@@ -333,14 +333,14 @@ void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in)
     posEkfLinkInput(l, in, &u);
     posEkfPredict(&l->ekf, &u);
     l->lastStepUs = in->nowUs;
+    l->lastCost = l->ekf.lastCost + POS_EKF_LINK_COST;
     if (l->ekf.fixSeq != l->fixSeqSeen) {
-        // a fix completed (at most one per step): its xy part settles the horizontal estimate
+        // fixes completed (one per step in practice; the last one's flags): their xy part settles the horizontal estimate
+        const uint16_t done = (uint16_t)(l->ekf.fixSeq - l->fixSeqSeen);
         l->fixSeqSeen = l->ekf.fixSeq;
         if (l->pos && (l->ekf.lastFixFlags & POS_EKF_FIX_XY)) {
             for (int a = 0; a < 2; a++) {
-                if (l->pos->settle[a] < UINT8_MAX) {
-                    l->pos->settle[a]++;
-                }
+                l->pos->settle[a] = (uint8_t)(l->pos->settle[a] + done > UINT8_MAX ? UINT8_MAX : l->pos->settle[a] + done);
             }
         }
     }
@@ -349,6 +349,11 @@ void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in)
         l->zExtraRun = 0;       // a fused fix ends the run of refused ones
     }
     mirror(l);
+}
+
+uint32_t posEkfLinkNextCost(const posEkfLink_t *l)
+{
+    return posEkfNextCost(&l->ekf) + POS_EKF_LINK_COST;
 }
 
 void posEkfLinkInit(posEkfLink_t *l, const posEkfParams_t *p, altLoopCore_t *alt, posLoopCore_t *pos)

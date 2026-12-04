@@ -74,6 +74,7 @@ static inline float sq(float x) { return x * x; }
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 static inline float maxf(float a, float b) { return a > b ? a : b; }
 static inline float minf(float a, float b) { return a < b ? a : b; }
+static inline uint32_t minu(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 static float wrapPi(float a)
 {
@@ -175,12 +176,11 @@ static inline __attribute__((always_inline)) void applyF(const ekfStep_t *s, con
     }
 }
 
-// P = F P F^T, block-sparse: G = F P column by column (P is symmetric: its row c is its column c), then the rows of
-// G F^T = F applied to G's rows; only the upper triangle is computed (rows 9..14 of F are the identity)
-static void covPredict(float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp)
+// P = F P F^T, block-sparse, in two halves: G = F P column by column (P is symmetric: its row c is its column c), then the
+// rows of G F^T = F applied to G's rows; only the upper triangle is computed (rows 9..14 of F are the identity)
+static void covPredictG(const float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp, float G[9][POS_EKF_N])
 {
     const ekfStep_t s = *sp;
-    float G[9][POS_EKF_N];
     float y[9];
 #pragma GCC unroll 15
     for (int c = 0; c < POS_EKF_N; c++) {
@@ -189,6 +189,12 @@ static void covPredict(float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp)
             G[r][c] = y[r];
         }
     }
+}
+
+static void covPredictRows(float P[POS_EKF_N][POS_EKF_N], const ekfStep_t *sp, float G[9][POS_EKF_N])
+{
+    const ekfStep_t s = *sp;
+    float y[9];
 #pragma GCC unroll 9
     for (int r = 0; r < 9; r++) {
         applyF(&s, G[r], y, r < 3);
@@ -277,7 +283,9 @@ static void histFlush(posEkf_t *e)
             }
             e->histPsi[k] += e->histPolyPsi;
         }
-        memset(e->histPoly, 0, sizeof(e->histPoly));
+        for (int k = 0; k < 3; k++) {       // (no memset: newlib's is a slow byte loop)
+            e->histPoly[k][0] = e->histPoly[k][1] = e->histPoly[k][2] = 0.0f;
+        }
         e->histPolyPsi = 0.0f;
         e->histDirty = false;
     }
@@ -463,8 +471,12 @@ static inline float hDot(const hRow_t *H, const float *x)
 }
 
 // h = P H^T: P is symmetric, so H's rows of P are summed (contiguous)
-static inline void pHt(const float *P, const hRow_t *H, float h[POS_EKF_N])
+static void pFlush(posEkf_t *e);
+
+static inline void pHt(posEkf_t *e, const hRow_t *H, float h[POS_EKF_N])
 {
+    pFlush(e);              // (a deferred covariance update first: P is read)
+    const float *P = &e->P[0][0];
     const float v0 = H->val[0];
     const float *r0 = P + H->idx[0] * POS_EKF_N;
 #pragma GCC unroll 15
@@ -492,7 +504,6 @@ static bool scalarFuseH(posEkf_t *e, const hRow_t *H, const float h[POS_EKF_N], 
                         uint16_t freeze, float dx[POS_EKF_N], float *nis)
 {
     float K[POS_EKF_N];
-    float *P = &e->P[0][0];
     const float S = hDot(H, h) + Rm;
     const float inn = y - hDot(H, dx);
     if (nis) {
@@ -515,26 +526,14 @@ static bool scalarFuseH(posEkf_t *e, const hRow_t *H, const float h[POS_EKF_N], 
     for (int i = 0; i < POS_EKF_N; i++) {
         dx[i] += K[i] * inn;
     }
-    for (int i = 0; i < POS_EKF_N; i++) {
-        float *row = P + i * POS_EKF_N;
-        if ((freeze >> i) & 1u) {
-            // a frozen state: P - K h' - h K' + S K K' with its own gain zero and the optimal one for the others is
-            // P_ij - h_i K_j on its row (Schmidt-consider: the covariances with the free states follow, its variance stays)
-            const float a = -h[i];
-            for (int j = i; j < POS_EKF_N; j++) {
-                const float v = row[j] + a * K[j];
-                row[j] = v;
-                P[j * POS_EKF_N + i] = v;
-            }
-        } else {
-            const float a = -K[i];
-            for (int j = i; j < POS_EKF_N; j++) {
-                const float v = row[j] + a * h[j];
-                row[j] = v;
-                P[j * POS_EKF_N + i] = v;
-            }
-        }
-    }
+    // the covariance follows as an item of its own (pRun)
+    pFlush(e);
+    ekfRank_t *u = &e->pu;
+    u->n = 1;
+    u->clamp = false;
+    u->freeze = freeze;
+    memcpy(u->h[0], h, sizeof(u->h[0]));
+    memcpy(u->K[0], K, sizeof(u->K[0]));
     return true;
 }
 
@@ -542,7 +541,7 @@ static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float ga
                        float dx[POS_EKF_N], float *nis)
 {
     float h[POS_EKF_N];
-    pHt(&e->P[0][0], H, h);
+    pHt(e, H, h);
     return scalarFuseH(e, H, h, y, Rm, gate2, freeze, dx, nis);
 }
 
@@ -551,7 +550,6 @@ static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float ga
 static bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], const hRow_t *H1, const float h1[POS_EKF_N],
                   const float y[2], float Rm, uint16_t freeze, float dx[POS_EKF_N])
 {
-    float *P = &e->P[0][0];
     const float s00 = hDot(H0, h0) + Rm, s11 = hDot(H1, h1) + Rm, s01 = hDot(H0, h1);
     const float det = s00 * s11 - s01 * s01;
     if (!(det > 0.0f)) {
@@ -576,25 +574,70 @@ static bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], cons
             dx[i] += K0[i] * n0 + K1[i] * n1;
         }
     }
-    for (int i = 0; i < POS_EKF_N; i++) {
-        float *row = P + i * POS_EKF_N;
-        if ((freeze >> i) & 1u) {
-            const float a0 = -h0[i], a1 = -h1[i];       // a frozen state: see scalarFuseH
-            for (int j = i; j < POS_EKF_N; j++) {
-                const float v = row[j] + a0 * K0[j] + a1 * K1[j];
-                row[j] = v;
-                P[j * POS_EKF_N + i] = v;
+    pFlush(e);
+    ekfRank_t *u = &e->pu;
+    u->n = 2;
+    u->clamp = false;
+    u->freeze = freeze;
+    memcpy(u->h[0], h0, sizeof(u->h[0]));
+    memcpy(u->h[1], h1, sizeof(u->h[1]));
+    memcpy(u->K[0], K0, sizeof(u->K[0]));
+    memcpy(u->K[1], K1, sizeof(u->K[1]));
+    return true;
+}
+
+// the deferred covariance update: P <- P - K h' (one triangle, mirrored as it is written); a state in freeze is
+// Schmidt-consider, its row P_ij - h_i K_j keeps its variance
+static void pRun(posEkf_t *e)
+{
+    ekfRank_t *u = &e->pu;
+    float *P = &e->P[0][0];
+    const uint16_t freeze = u->freeze;
+    if (u->n == 1) {
+        const float *h = u->h[0], *K = u->K[0];
+        for (int i = 0; i < POS_EKF_N; i++) {
+            float *row = P + i * POS_EKF_N;
+            if ((freeze >> i) & 1u) {
+                const float a = -h[i];
+                for (int j = i; j < POS_EKF_N; j++) {
+                    const float v = row[j] + a * K[j];
+                    row[j] = v;
+                    P[j * POS_EKF_N + i] = v;
+                }
+            } else {
+                const float a = -K[i];
+                for (int j = i; j < POS_EKF_N; j++) {
+                    const float v = row[j] + a * h[j];
+                    row[j] = v;
+                    P[j * POS_EKF_N + i] = v;
+                }
             }
-        } else {
-            const float a0 = -K0[i], a1 = -K1[i];
-            for (int j = i; j < POS_EKF_N; j++) {
-                const float v = row[j] + a0 * h0[j] + a1 * h1[j];
-                row[j] = v;
-                P[j * POS_EKF_N + i] = v;
+        }
+    } else if (u->n == 2) {
+        const float *h0 = u->h[0], *h1 = u->h[1], *K0 = u->K[0], *K1 = u->K[1];
+        for (int i = 0; i < POS_EKF_N; i++) {
+            float *row = P + i * POS_EKF_N;
+            if ((freeze >> i) & 1u) {
+                const float a0 = -h0[i], a1 = -h1[i];
+                for (int j = i; j < POS_EKF_N; j++) {
+                    const float v = row[j] + a0 * K0[j] + a1 * K1[j];
+                    row[j] = v;
+                    P[j * POS_EKF_N + i] = v;
+                }
+            } else {
+                const float a0 = -K0[i], a1 = -K1[i];
+                for (int j = i; j < POS_EKF_N; j++) {
+                    const float v = row[j] + a0 * h0[j] + a1 * h1[j];
+                    row[j] = v;
+                    P[j * POS_EKF_N + i] = v;
+                }
             }
         }
     }
-    return true;
+    u->n = 0;
+    if (u->clamp) {
+        covClamp(e);
+    }
 }
 
 // inject dx into the nominal state (p, v, q left-multiplied by Exp(dth), biases clamped) and carry it into the past
@@ -763,6 +806,7 @@ void posEkfInit(posEkf_t *e, const posEkfParams_t *p)
 
 void posEkfSetQuat(posEkf_t *e, const float q[4])
 {
+    pFlush(e);
     memcpy(e->q, q, sizeof(e->q));
     qNormalise(e->q);
     qToR(e->q, e->R);
@@ -795,6 +839,7 @@ float posEkfBiasUp(const posEkf_t *e)
 
 void posEkfResetXY(posEkf_t *e, const float pxy[2])
 {
+    pFlush(e);
     float dp[3] = { pxy[0] - e->pos[0], pxy[1] - e->pos[1], 0.0f };
     const float zero[3] = { 0.0f, 0.0f, 0.0f };
     histCorrect(e, dp, zero, zero, 0.0f);
@@ -810,6 +855,7 @@ void posEkfResetXY(posEkf_t *e, const float pxy[2])
 
 void posEkfZeroHorizontalVelocity(posEkf_t *e)
 {
+    pFlush(e);
     restartVelXY(e);
 }
 
@@ -851,8 +897,8 @@ static void dragItem(posEkf_t *e)
     bool fused = false;
     if (ok[0] && ok[1]) {
         float h[2][POS_EKF_N];
-        pHt(&e->P[0][0], &H[0], h[0]);
-        pHt(&e->P[0][0], &H[1], h[1]);
+        pHt(e, &H[0], h[0]);
+        pHt(e, &H[1], h[1]);
         const float s00 = hDot(&H[0], h[0]) + Rm, s11 = hDot(&H[1], h[1]) + Rm, s01 = hDot(&H[0], h[1]);
         const float det = s00 * s11 - s01 * s01;
         const float nis = (y[0] * y[0] * s11 - 2.0f * y[0] * y[1] * s01 + y[1] * y[1] * s00) / det;
@@ -951,8 +997,8 @@ static void tiltRefItem(posEkf_t *e)
     }
     const float Rm = sq(prm->tiltRefSigma);
     for (int pass = 0; pass < 2; pass++) {
-        pHt(&e->P[0][0], &H[0], h[0]);
-        pHt(&e->P[0][0], &H[1], h[1]);
+        pHt(e, &H[0], h[0]);
+        pHt(e, &H[1], h[1]);
         const float s00 = hDot(&H[0], h[0]) + Rm, s11 = hDot(&H[1], h[1]) + Rm, s01 = hDot(&H[0], h[1]);
         const float det = s00 * s11 - s01 * s01;
         const float nis = (y[0] * y[0] * s11 - 2.0f * y[0] * y[1] * s01 + y[1] * y[1] * s00) / det;
@@ -1054,7 +1100,7 @@ static void groundItem(posEkf_t *e)
     zeroN(dx);
     if (scalarFuse(e, &H, y, R, gate2, freeze, dx, NULL)) {
         applyCorrection(e, dx);
-        covClamp(e);
+        e->pu.clamp = true;         // (the diagonal limits follow the deferred covariance update)
     }
 }
 
@@ -1329,7 +1375,7 @@ static int chanDecide(posEkf_t *e, posEkfChan_t *ch, const int *ax, int n, bool 
     float Spp[2][2] = { { 0 } };
     for (int i = 0; i < n; i++) {
         buildHpos(e, ax[i], D, &Hout[i]);
-        pHt(&e->P[0][0], &Hout[i], hout[i]);
+        pHt(e, &Hout[i], hout[i]);
     }
     for (int i = 0; i < n; i++) {
         for (int j = i; j < n; j++) {
@@ -1560,7 +1606,7 @@ static void fixStage(posEkf_t *e)
         zeroN(dx);
         for (int i = 0; i < 2; i++) {
             buildHpos(e, i, c.D, &H[i]);
-            pHt(&e->P[0][0], &H[i], h[i]);
+            pHt(e, &H[i], h[i]);
         }
         const float y[2] = { f->pos[0] - pc[0], f->pos[1] - pc[1] };
         fuse2(e, &H[0], h[0], &H[1], h[1], y, Rd, 0, dx);
@@ -1601,7 +1647,11 @@ static void fixStage(posEkf_t *e)
     }
     fixAdvance(f, f->stage);
     if (f->stage == FS_END) {
-        fixFinish(e);
+        if (e->pu.n) {
+            e->fixWait = true;      // complete when its covariance update has run (fixSettle)
+        } else {
+            fixFinish(e);
+        }
     }
 }
 
@@ -1620,11 +1670,7 @@ bool posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool hasYa
     }
     posEkfFixSlot_t *f = &e->fq[(e->fqHead + e->fqCount) % POS_EKF_FIXQ];
     e->fqCount++;
-    memset(f, 0, sizeof(*f));
-    f->used = true;
-    f->hasYaw = hasYaw;
-    f->chanMask = mask;
-    f->decXY = CH_REFUSED;
+    *f = (posEkfFixSlot_t){ .used = true, .hasYaw = hasYaw, .chanMask = mask, .decXY = CH_REFUSED };
     memcpy(f->pos, pos, sizeof(f->pos));
     f->yaw = yaw;
     f->sigma = sigma;
@@ -1647,20 +1693,40 @@ uint8_t posEkfFixPending(const posEkf_t *e)
 
 // ------------------------------------------------------------------------------------------------ predict
 
-// the covariance step of the block of predicts since the last one, and the history entry
-static void covBlock(posEkf_t *e)
+// the covariance step of the block of predicts since the last one, and the history entry: first half (G = F P, the
+// block's sums are taken and the next block starts)
+static void covStage1(posEkf_t *e)
 {
-    const posEkfParams_t *prm = &e->p;
-    const float D = e->blkDt;
-    ekfStep_t s;
+    ekfCovSnap_t *s = &e->cov;
+    ekfStep_t st;
     for (int i = 0; i < 3; i++) {
-        s.rf[i] = e->blkRf[i];
+        s->rf[i] = st.rf[i] = e->blkRf[i];
         for (int j = 0; j < 3; j++) {
-            s.Rdt[i][j] = D * e->lastRa[i][j];
+            s->Rdt[i][j] = st.Rdt[i][j] = e->blkDt * e->lastRa[i][j];
         }
     }
-    s.hdt = 0.5f * D;
-    covPredict(e->P, &s);
+    s->D = e->blkDt;
+    s->qbaz = e->blkQbaz;
+    st.hdt = 0.5f * e->blkDt;
+    covPredictG((const float (*)[POS_EKF_N])e->P, &st, s->G);
+    e->blkDt = 0.0f;
+    e->blkQbaz = 0.0f;
+    e->blkRf[0] = e->blkRf[1] = e->blkRf[2] = 0.0f;
+    histPush(e);
+    e->covPend = true;
+}
+
+// second half: P = G F' and the process noise of the block
+static void covStage2(posEkf_t *e)
+{
+    const posEkfParams_t *prm = &e->p;
+    const ekfCovSnap_t *s = &e->cov;
+    ekfStep_t st;
+    memcpy(st.rf, s->rf, sizeof(st.rf));
+    memcpy(st.Rdt, s->Rdt, sizeof(st.Rdt));
+    st.hdt = 0.5f * s->D;
+    const float D = s->D;
+    covPredictRows(e->P, &st, e->cov.G);
     const float qa = sq(prm->accNoise);
     for (int i = 0; i < 3; i++) {
         const float cpv = qa * D * D * 0.5f;
@@ -1672,37 +1738,159 @@ static void covBlock(posEkf_t *e)
         e->P[IBA + i][IBA + i] += sq(prm->accBiasNoise) * D;
         e->P[IBG + i][IBG + i] += sq(prm->gyroBiasNoise) * D;
     }
-    e->P[IBA + 2][IBA + 2] += e->blkQbaz;
+    e->P[IBA + 2][IBA + 2] += s->qbaz;
     covClamp(e);
-    e->blkDt = 0.0f;
-    e->blkQbaz = 0.0f;
-    e->blkRf[0] = e->blkRf[1] = e->blkRf[2] = 0.0f;
-    histPush(e);
+    e->covPend = false;
 }
 
-// one work item (true), or nothing to do (false)
-static bool workItem(posEkf_t *e)
+// P with the covariance step and the measurement update that are deferred applied (whatever reads or writes P calls it)
+static void pFlush(posEkf_t *e)
 {
-    // the lazy history correction is flushed in a call of its own, before the fix stages when it is overdue
-    const bool flushDue = e->histNew >= POS_EKF_HIST_FLUSH;
-    if (e->impactPend) {
-        impactItem(e);
-    } else if (flushDue && (!e->fqCount || e->histNew >= POS_EKF_HIST_FLUSH + 2)) {
-        histFlush(e);
-    } else if (e->fqCount) {
-        fixStage(e);
-    } else if (flushDue) {
-        histFlush(e);
-    } else if (e->tiltPend) {
-        tiltRefItem(e);
-    } else if (e->dragPend) {
-        dragItem(e);
-    } else if (e->gndPend) {
-        groundItem(e);
-    } else {
-        return false;
+    if (e->covPend) {
+        covStage2(e);
     }
-    return true;
+    if (e->pu.n) {
+        pRun(e);
+    }
+}
+
+void posEkfSyncCov(posEkf_t *e)
+{
+    pFlush(e);
+}
+
+// the cost model: instructions of an item, measured on a Cortex-M4F (qemu/bench_link.c, run_bench.sh); the first four are
+// the covariance work, the others the fix stages and the decimated updates (their covariance update is the item PU)
+static const uint16_t itemCost[POS_EKF_ITEM_N] = {
+    [POS_EKF_ITEM_COV1] = 1950, [POS_EKF_ITEM_COV2] = 1450, [POS_EKF_ITEM_PU] = 1500, [POS_EKF_ITEM_IMPACT] = 600,
+    [POS_EKF_ITEM_FLUSH] = 2100, [POS_EKF_ITEM_YAW] = 2300, [POS_EKF_ITEM_XYG] = 1800, [POS_EKF_ITEM_XYF] = 3300,
+    [POS_EKF_ITEM_Z] = 2750, [POS_EKF_ITEM_TILT] = 1700, [POS_EKF_ITEM_DRAG] = 2650, [POS_EKF_ITEM_GROUND] = 1500,
+};
+#define COST_PU2 2000          // the covariance update of a 2x2 measurement (xy fix, drag, anchor)
+
+static uint32_t costOf(const posEkf_t *e, int item)
+{
+    return item == POS_EKF_ITEM_PU && e->pu.n == 2 ? COST_PU2 : itemCost[item];
+}
+
+// a fix that has run its last stage waits until its covariance update has run
+static void fixSettle(posEkf_t *e)
+{
+    if (e->fixWait && !e->pu.n) {
+        e->fixWait = false;
+        fixFinish(e);
+    }
+}
+
+static int fixItem(const posEkf_t *e)
+{
+    switch (e->fq[e->fqHead].stage) {
+    case FS_YAW: return POS_EKF_ITEM_YAW;
+    case FS_XYG: return POS_EKF_ITEM_XYG;
+    case FS_XYF: return POS_EKF_ITEM_XYF;
+    default: return POS_EKF_ITEM_Z;
+    }
+}
+
+// the item to run next: the half-done covariance step, the deferred update, the next covariance step, an impact, the flush
+// when it is overdue, the oldest fix's next stage, the flush, the anchor, drag, ground
+static int nextItem(posEkf_t *e)
+{
+    fixSettle(e);
+    const bool flushDue = e->histNew >= POS_EKF_HIST_FLUSH;
+    if (e->covPend) {
+        return POS_EKF_ITEM_COV2;
+    }
+    if (e->pu.n) {
+        return POS_EKF_ITEM_PU;
+    }
+    if (e->blkDt >= POS_EKF_COV_DT) {
+        return POS_EKF_ITEM_COV1;
+    }
+    if (e->impactPend) {
+        return POS_EKF_ITEM_IMPACT;
+    }
+    if (flushDue && (!e->fqCount || e->histNew >= POS_EKF_HIST_FLUSH + 2)) {
+        return POS_EKF_ITEM_FLUSH;
+    }
+    const int aux = e->tiltPend ? POS_EKF_ITEM_TILT : (e->dragPend ? POS_EKF_ITEM_DRAG : (e->gndPend ? POS_EKF_ITEM_GROUND : POS_EKF_ITEM_NONE));
+    if (e->fqCount) {
+        // the fix stages come first, but a stage that overtakes a waiting anchor / drag / ground update POS_EKF_AUX_SKIP
+        // times lets it go first (a task that is slow for its fixes must still run the drag updates)
+        if (aux == POS_EKF_ITEM_NONE || e->auxSkip < POS_EKF_AUX_SKIP) {
+            e->auxSkip += aux != POS_EKF_ITEM_NONE;
+            return fixItem(e);
+        }
+    }
+    e->auxSkip = 0;
+    if (flushDue) {
+        return POS_EKF_ITEM_FLUSH;
+    }
+    return aux;
+}
+
+static void runItem(posEkf_t *e, int item)
+{
+    switch (item) {
+    case POS_EKF_ITEM_COV1: covStage1(e); break;
+    case POS_EKF_ITEM_COV2: covStage2(e); break;
+    case POS_EKF_ITEM_PU: pRun(e); break;
+    case POS_EKF_ITEM_IMPACT: impactItem(e); break;
+    case POS_EKF_ITEM_FLUSH: histFlush(e); break;
+    case POS_EKF_ITEM_TILT: tiltRefItem(e); break;
+    case POS_EKF_ITEM_DRAG: dragItem(e); break;
+    case POS_EKF_ITEM_GROUND: groundItem(e); break;
+    default: fixStage(e); break;
+    }
+}
+
+// what the next call will cost at most (the scheduler's anticipated execution time): the nominal step and the items that
+// are due now or will be armed by the next step, packed as the call packs them
+uint32_t posEkfNextCost(const posEkf_t *e)
+{
+    uint32_t due = 0;
+    if (e->covPend) {
+        due += itemCost[POS_EKF_ITEM_COV2];
+    }
+    if (e->pu.n) {
+        due += costOf(e, POS_EKF_ITEM_PU);
+    }
+    if (e->blkDt + POS_EKF_STEP_DT * 0.75f >= POS_EKF_COV_DT) {
+        due += itemCost[POS_EKF_ITEM_COV1] + itemCost[POS_EKF_ITEM_COV2];
+    }
+    if (e->impactPend) {
+        due += itemCost[POS_EKF_ITEM_IMPACT];
+    }
+    if (e->histNew >= POS_EKF_HIST_FLUSH) {
+        due += itemCost[POS_EKF_ITEM_FLUSH];
+    }
+    for (int i = 0, k = e->fqHead; i < e->fqCount; i++, k = (k + 1) % POS_EKF_FIXQ) {
+        // the stages the slot has left, each with its covariance update (the xy fuse stage only when the gate said yes)
+        const posEkfFixSlot_t *f = &e->fq[k];
+        const bool xy = (f->chanMask & POS_EKF_FIX_XY) != 0;
+        if (f->stage <= FS_YAW && f->hasYaw) {
+            due += itemCost[POS_EKF_ITEM_YAW] + itemCost[POS_EKF_ITEM_PU];
+        }
+        if (f->stage <= FS_XYG && xy) {
+            due += itemCost[POS_EKF_ITEM_XYG];
+        }
+        if (xy && f->stage <= FS_XYF) {
+            due += itemCost[POS_EKF_ITEM_XYF] + COST_PU2;
+        }
+        if (f->stage <= FS_Z && (f->chanMask & POS_EKF_FIX_Z)) {
+            due += itemCost[POS_EKF_ITEM_Z] + itemCost[POS_EKF_ITEM_PU];
+        }
+    }
+    if (e->tiltPend) {
+        due += itemCost[POS_EKF_ITEM_TILT] + COST_PU2;
+    }
+    if (e->dragPend) {
+        due += itemCost[POS_EKF_ITEM_DRAG] + COST_PU2;
+    }
+    if (e->gndPend) {
+        due += itemCost[POS_EKF_ITEM_GROUND] + itemCost[POS_EKF_ITEM_PU];
+    }
+    return POS_EKF_PRED_COST + (due < POS_EKF_CALL_BUDGET ? due : POS_EKF_CALL_BUDGET);
 }
 
 void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
@@ -1805,21 +1993,30 @@ void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
             e->tiltPend = true;
         }
     }
-    // work: one item per 4 ms of dt (so 250 items/s however fast the task runs, at most 3 per call); the covariance
-    // step when 14 ms of predicts have accumulated is one of them
-    e->workCredit = minf(e->workCredit + dt * 250.0f, 3.5f);
-    int items = (int)(e->workCredit + 0.02f);
-    items = items > 3 ? 3 : items;
-    e->workCredit -= (float)items;
-    if (e->blkDt >= POS_EKF_COV_DT) {
-        covBlock(e);
-        if (--items < 0) {
-            e->workCredit += (float)items;      // (more than the call's credit: the next calls pay it back)
-            items = 0;
+    // the work items, paid from a token bucket: POS_EKF_CALL_RATE per call, at most POS_EKF_CALL_BUDGET in it (the most any
+    // call spends; an item waits until the bucket holds its cost, none costs more than the bucket). A task whose period
+    // is longer than POS_EKF_SLOW_DT gets both in proportion (the work is by time, up to 3 times)
+    e->dtAvg = e->steps == 1 ? dt : e->dtAvg + (dt - e->dtAvg) * 0.1f;
+    const float scale = clampf(e->dtAvg * (1.0f / POS_EKF_SLOW_DT), 1.0f, 3.0f);
+    const uint32_t cap = (uint32_t)(POS_EKF_CALL_BUDGET * scale);
+    e->credit = minu(e->credit + (uint32_t)(POS_EKF_CALL_RATE * scale), (uint32_t)(POS_EKF_CALL_BANK * scale));
+    uint32_t spent = 0;
+    e->lastItems = 0;
+    for (;;) {
+        const int item = nextItem(e);
+        if (item == POS_EKF_ITEM_NONE) {
+            break;
         }
+        const uint32_t cost = costOf(e, item);      // (before it runs: a covariance update that is done is no longer 1 or 2 rows)
+        if (cost > e->credit || spent + cost > cap) {
+            break;
+        }
+        runItem(e, item);
+        e->credit -= cost;
+        spent += cost;
+        e->lastItems |= (uint16_t)(1u << item);
     }
-    while (items-- > 0 && workItem(e)) {
-    }
+    e->lastCost = POS_EKF_PRED_COST + spent;
 }
 
 // ------------------------------------------------------------------------------------------------ owner write-backs
@@ -1856,6 +2053,7 @@ void posEkfSetVertical(posEkf_t *e, float dz, float dvz, float dbUp)
 // as dv = -delay P_vv / S innovation), the opposite of what happened.
 void posEkfInflate(posEkf_t *e, const float varV[3], const float varBaWorld[3], float delay)
 {
+    pFlush(e);
     for (int i = 0; i < 3; i++) {
         if (varV[i] > e->P[3 + i][3 + i]) {
             const float d = varV[i] - e->P[3 + i][3 + i];
