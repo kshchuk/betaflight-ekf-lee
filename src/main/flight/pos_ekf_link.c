@@ -333,7 +333,7 @@ static EKF_FAST_CODE void syncWrites(posEkfLink_t *l)
 
 // the vertical pre-checks ran in altLoopCoreFix: from posLoopCoreFix only note that z may go along; a height-only
 // fix (MSP2_ALT_LOOP) goes into the EKF's queue as it is (its result arrives within a few steps)
-static EKF_FAST_CODE bool zFix(void *ctx, float zMeas, uint32_t captureUs, float sigma, uint32_t nowUs)
+static EKF_COLD bool zFix(void *ctx, float zMeas, uint32_t captureUs, float sigma, uint32_t nowUs)
 {
     posEkfLink_t *l = ctx;
     if (l->batch) {
@@ -346,7 +346,7 @@ static EKF_FAST_CODE bool zFix(void *ctx, float zMeas, uint32_t captureUs, float
     return false;
 }
 
-static EKF_FAST_CODE void posFix(void *ctx, altLoopCore_t *alt, const float pos[3], bool hasYaw, float yaw, uint32_t captureUs,
+static EKF_COLD void posFix(void *ctx, altLoopCore_t *alt, const float pos[3], bool hasYaw, float yaw, uint32_t captureUs,
                    float sigma, uint32_t nowUs)
 {
     posEkfLink_t *l = ctx;

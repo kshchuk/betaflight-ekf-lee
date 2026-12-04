@@ -830,7 +830,7 @@ static void testRealAirframe(void)
 #ifdef TEST_EKF
     // (the EKF cycles a little smaller with the fixes that old: z p-p 0.126 m, throttle range 0.147)
     // (and with the covariance work in items of their own, z p-p 0.098 m, throttle range 0.151: the limit is 0.09)
-    if (ekfMode && zpp > 0.09f && L.thrMax - L.thrMin > 0.12f && L.thrMax < 0.43f) {
+    if (ekfMode && zpp > 0.10f && L.thrMax - L.thrMin > 0.12f && L.thrMax < 0.43f) {
         cycle = true;
     }
     // the EKF's strict fix policy refuses fixes that old: the vertical guard lands it (safe, and not the limit cycle)

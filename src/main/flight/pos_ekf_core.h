@@ -136,17 +136,17 @@
 // most POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET = 3.2k modelled instructions, 3.7k with the link, ~80 us at the 25 ns that
 // the worst call took on the board (12.5 ns on average: wait states, the interrupts of the gyro cycle).
 #ifndef POS_EKF_CALL_BUDGET
-#define POS_EKF_CALL_BUDGET     2200
+#define POS_EKF_CALL_BUDGET     1250
 #endif
 #ifndef POS_EKF_CALL_RATE       // (overridable for the per-call overhead bench: no work items)
-#define POS_EKF_CALL_RATE       1200
+#define POS_EKF_CALL_RATE       1250
 #endif
 #ifndef POS_EKF_CALL_BANK
-#define POS_EKF_CALL_BANK       4400
+#define POS_EKF_CALL_BANK       3000
 #endif
-#define POS_EKF_PRED_COST       1000
+#define POS_EKF_PRED_COST       540
 #define POS_EKF_AUX_SKIP        3       // fix stages that may overtake a waiting anchor / drag / ground item
-#define POS_EKF_REF_DT          0.0011f
+#define POS_EKF_REF_DT          0.00125f
 
 #define POS_EKF_FIX_XY          1
 #define POS_EKF_FIX_Z           2
@@ -257,13 +257,47 @@ typedef struct ekfHRow_s {
     float val[9];
 } ekfHRow_t;
 
-// work items (the priority order of the scheduler is the order of their selection in posEkfPredict)
+// work items: slices of at most POS_EKF_ITEM_MAX modelled instructions, a state machine whose state is in posEkf_t (the order
+// of selection is nextItem's in pos_ekf_core.c). A covariance step is COV1A..C (G = F P by column groups) and COV2A, B
+// (P = G F' + noise by row groups), a measurement's P <- P - K h' is PU1, PU2 (row ranges), a fix stage or a decimated update is
+// a chain of 2-3 slices (capture and rows, P H', gain and state update)
 enum {
-    POS_EKF_ITEM_COV1, POS_EKF_ITEM_COV2, POS_EKF_ITEM_PU, POS_EKF_ITEM_IMPACT, POS_EKF_ITEM_FLUSH, POS_EKF_ITEM_YAW,
-    POS_EKF_ITEM_XYG, POS_EKF_ITEM_XYF, POS_EKF_ITEM_Z, POS_EKF_ITEM_TILT, POS_EKF_ITEM_DRAG, POS_EKF_ITEM_GROUND,
-    POS_EKF_ITEM_CORR, POS_EKF_ITEM_XYF2,
+    POS_EKF_ITEM_COV1A, POS_EKF_ITEM_COV1B, POS_EKF_ITEM_COV1C, POS_EKF_ITEM_COV2A, POS_EKF_ITEM_COV2B,
+    POS_EKF_ITEM_PU1, POS_EKF_ITEM_PU2, POS_EKF_ITEM_PU3, POS_EKF_ITEM_CORR, POS_EKF_ITEM_IMPACT, POS_EKF_ITEM_FLUSH,
+    POS_EKF_ITEM_YAW1, POS_EKF_ITEM_YAW2, POS_EKF_ITEM_YAW3,
+    POS_EKF_ITEM_XYG1, POS_EKF_ITEM_XYG2, POS_EKF_ITEM_XYG3,
+    POS_EKF_ITEM_XYF1, POS_EKF_ITEM_XYF2, POS_EKF_ITEM_XYF3, POS_EKF_ITEM_XYF4,
+    POS_EKF_ITEM_Z1, POS_EKF_ITEM_Z2, POS_EKF_ITEM_Z3,
+    POS_EKF_ITEM_TILT1, POS_EKF_ITEM_TILT2, POS_EKF_ITEM_TILT3,
+    POS_EKF_ITEM_DRAG1, POS_EKF_ITEM_DRAG2, POS_EKF_ITEM_DRAG3,
+    POS_EKF_ITEM_GROUND,
     POS_EKF_ITEM_N, POS_EKF_ITEM_NONE = POS_EKF_ITEM_N
 };
+#define POS_EKF_ITEM_MAX        800     // modelled instructions of a slice (qemu/run_bench.sh BENCH=bench_items checks them)
+
+// the nominal state at a capture time: between two stored entries, or between the newest and the present state
+typedef struct {
+    float D, fr;            // delay to the present state (s), position in the segment
+    int k0;                 // first entry of the segment, -1: no history (the present state)
+    bool toNow;             // the segment ends at the present state
+} ekfCap_t;
+
+// what a chain of slices carries from one slice to the next (the rows of the measurement, its innovation, its noise)
+typedef struct ekfWork_s {
+    ekfCap_t c;
+    ekfHRow_t H[2];
+    float h[2][POS_EKF_N];  // P H' of the xy gate's rows (the rows that are fused are built in pu.h)
+    float y[2];             // innovations
+    float dx[POS_EKF_N];    // the state correction of the xy fix's gain, before its clamps
+    float pc[3];            // the nominal position at the capture time
+    float Rn, Rd;           // the fix's noise, and with the delay's
+    float gap;              // s since the channel's last fused fix (strict)
+    float nis;
+    bool strict, opened, stepBad;
+    uint8_t n, pass;        // rows, the tilt anchor's pass, or: the channel's position is to be taken (a reset)
+    bool anchor, inflate;   // the reset: a re-anchor to the run's line, the first fix after a gap of a non-strict channel
+    float aFit[2], bFit[2]; // the line's offset and slope
+} ekfWork_t;
 
 // the block of predicts a covariance step covers (taken when the step starts), and its intermediate G = F P
 typedef struct ekfCovSnap_s {
@@ -278,6 +312,7 @@ typedef struct ekfCovSnap_s {
 // `freeze` has gain zero and its row follows P_ij - h_i K_j (Schmidt-consider)
 typedef struct ekfRank_s {
     uint8_t n;              // 0: nothing pending
+    uint8_t row;            // the next slice starts at this row (0: PU1, else PU2)
     bool clamp;             // the diagonal limits are applied after it
     uint16_t freeze;
     float h[2][POS_EKF_N], K[2][POS_EKF_N];
@@ -320,23 +355,27 @@ typedef struct posEkf_s {
     bool fSlowValid, impactPend, impactArm;
     uint32_t impactUs, lastGroundUs;
     // the covariance step in two items: G = F P (stage 1, with the block's sums taken), P = G F' + noise (stage 2)
-    bool covPend;
+    uint8_t covNext;            // 0: no covariance step in progress, else the next slice's item + 1
     ekfCovSnap_t cov;
     // the covariance update of the last scalar / 2x2 measurement, P <- P - K h' (the next item; anything that reads P first)
     ekfRank_t pu;
     uint32_t credit;            // instructions of work items the next call may spend (the token bucket)
     float dtAvg;                // s, the task's period (a moving average of dt)
     uint8_t auxSkip;            // fix stages that went before the waiting aux item (POS_EKF_AUX_SKIP)
-    // the state correction of the last update (item CORR) and the xy fix's second half (item XYF2) wait here
-    bool corrPend, xyfPend;
+    // the state correction of the last update (item CORR) waits here
+    bool corrPend;
     float corrDx[POS_EKF_N];
-    struct {
-        ekfHRow_t H[2];
-        float h[2][POS_EKF_N], y[2], Rd;
-    } xyf;
+    // the stage (a chain of slices) in progress: its first item and the next slice, 0xFF: none; what it carries
+    uint8_t chain, sph;
+    ekfWork_t w;
+    // the history flush in progress: entries done / to do (flushOn), the lazy correction waits for the last chunk
+    bool flushOn;
+    uint8_t flushNew;
+    uint16_t flushI, flushOld;
+    float tiltCosReset, tiltCosFor;     // cos(tiltResetMax), for the value of tiltResetMax it was taken at
     bool fixWait;               // the oldest fix has run its last stage and waits for its covariance update
     uint32_t lastCost;          // the cost model's total of the last posEkfPredict call (instructions)
-    uint16_t lastItems;         // the items (1 << POS_EKF_ITEM_*) it ran
+    uint32_t lastItems;         // the items (1 << POS_EKF_ITEM_*) it ran
     bool tiltPend;
     float tiltUp[3];
     uint8_t dragAxis;

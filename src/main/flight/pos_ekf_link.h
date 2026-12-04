@@ -152,7 +152,7 @@ typedef struct posEkfLink_s {
 } posEkfLink_t;
 
 // the link's own work per step (inputs, writes, mirror) on a Cortex-M4F, instructions (qemu/bench_link.c)
-#define POS_EKF_LINK_COST   450
+#define POS_EKF_LINK_COST   440
 
 // Fixes are queued in the EKF (posEkfFixMask copies them; their stages run over the next predicts), so they cost the
 // serial task next to nothing; the settle counts follow their completion.

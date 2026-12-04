@@ -671,9 +671,9 @@ static void delayedCase(int dSteps, double *worst)
     // (the budget of the work items is in proportion to the task's period, 3.6 times that of the default rate at these 4 ms
     // steps: a fix is fused sooner after its arrival, with a covariance a block older than the one it meets when it is processed
     // as captured, 30-60 % more difference than with one item per predict)
-    CHECK(dp < 8e-3, "delayed p differs %g", dp);
-    CHECK(dv < 4e-2, "delayed v differs %g", dv);
-    CHECK(dth < 5e-3, "delayed attitude differs %g", dth);
+    CHECK(dp < 5e-3, "delayed p differs %g", dp);
+    CHECK(dv < 2.5e-2, "delayed v differs %g", dv);
+    CHECK(dth < 3e-3, "delayed attitude differs %g", dth);
     CHECK(db < 1.5e-3, "delayed bias differs %g", db);
     CHECK(dP < 0.12, "delayed P differs %g", dP);
     CHECK(i2 < 1e-3, "innovations differ %g", i2);
@@ -1622,7 +1622,8 @@ static void testDrag(void)
         // the tilt error shrinks with the fixes (and without drag the bias is not observable: it drifts away)
         CHECK(tilt[fast][1] < 1.0 * tilt0 && tilt[fast][1] < tilt[fast][0], "tilt does not converge (%s): %g deg (start %g, no drag %g)", fast ? "fast" : "slow", tilt[fast][1], tilt0, tilt[fast][0]);
         // (0.6 before the work items were cut so small and paid by the task's period: the slow trajectory's bias error is
-        // 0.087 -> 0.115 against 0.148 without drag; the position and velocity errors 0.70 -> 0.78 m, 0.35 -> 0.39 m/s)
+        // 0.087 -> 0.115 against 0.148 without drag; the position and velocity errors 0.70 -> 0.78 m, 0.35 -> 0.39 m/s; with the
+        // items cut into slices of at most 800 instructions it is 0.116 against 0.151, still 0.8, not 0.6)
         CHECK(baErr[fast][1] < 0.8 * baErr[fast][0] && baErr[fast][1] < 0.12, "bias does not converge (%s): %g (no drag %g)", fast ? "fast" : "slow", baErr[fast][1], baErr[fast][0]);
     }
 }
@@ -1802,7 +1803,8 @@ static void testHygiene(void)
                     asym += e.P[i][j] != e.P[j][i];
                 }
                 const double d = e.P[i][i];
-                badDiag += !(d >= lo[i / 3] * 0.999) || d > hi[i / 3] * 1.001;
+                // (the limits are applied by the last slice of a covariance step: P is read whole)
+                badDiag += posEkfPSettled(&e) && (!(d >= lo[i / 3] * 0.999) || d > hi[i / 3] * 1.001);
             }
             nonfinite += !fin;
             const double qn = (double)e.q[0] * e.q[0] + (double)e.q[1] * e.q[1] + (double)e.q[2] * e.q[2] + (double)e.q[3] * e.q[3];
@@ -2330,6 +2332,7 @@ static void testCallCost(void)
         { "1000 Hz (jitter 30%), VO 15 Hz, heading every 2nd, 0.17 s old", 0.001, 0.3, 15, 0.17, 2, 0 },
         { "1000 Hz, floor, take-off and climb, VO 30 Hz + heading, 0.17 s old", 0.001, 0.3, 30, 0.17, 1, 1 },
         { "1000 Hz, hover, impact, refused fixes and a tilt reset", 0.001, 0.3, 30, 0.08, 1, 2 },
+        { "706 Hz (jitter 30%), VO 30 Hz + heading, fixes 0.17 s old", 0.001416, 0.3, 30, 0.17, 1, 0 },
         { "500 Hz (jitter 10%), VO 30 Hz + heading, fixes 0.12 s old", 0.002, 0.1, 30, 0.12, 1, 0 },
         { "250 Hz (jitter 10%), VO 30 Hz + heading, fixes 0.12 s old", 0.004, 0.1, 30, 0.12, 1, 0 },
         { "199 Hz (jitter 30%), VO 30 Hz + heading, fixes 0.17 s old", 0.00502, 0.3, 30, 0.17, 1, 0 },
@@ -2350,7 +2353,7 @@ static void testCallCost(void)
         CHECK(scn[i].dtMean > 0.0013 || o.maxCost <= POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET, "%s: max %u at the default rate", scn[i].name, o.maxCost);
         // (a task slower than the default rate gets its budget in proportion to its period: its calls are bigger, not
         // more even)
-        CHECK(ratio <= 2.1 || scn[i].dtMean > 0.0025, "%s: the worst call is %.2f times the average", scn[i].name, ratio);
+        CHECK(ratio <= 2.0 || scn[i].dtMean > 0.0025, "%s: the worst call is %.2f times the average", scn[i].name, ratio);
         CHECK(o.dropped <= (o.queued + o.dropped) / 100 && o.completed >= o.queued - 2,
               "%s: %d fixes completed of %d queued, %d dropped", scn[i].name, o.completed, o.queued, o.dropped);
         CHECK(o.holdErr < 0.06 || scn[i].mode != 0, "%s: hold error %g m", scn[i].name, o.holdErr);
