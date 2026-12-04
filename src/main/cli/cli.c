@@ -108,6 +108,9 @@ bool cliMode = false;
 #include "flight/imu.h"
 #include "flight/mixer.h"
 #include "flight/pid.h"
+#ifdef USE_POS_EKF_PROF
+#include "flight/pos_ekf_prof.h"
+#endif
 #include "flight/position.h"
 #include "flight/servos.h"
 
@@ -4865,6 +4868,32 @@ if (buildKey) {
 #endif
 }
 
+#ifdef USE_POS_EKF_PROF
+static void cliEkfProf(const char *cmdName, char *cmdline)
+{
+    UNUSED(cmdName);
+    if (cmdline && strcasecmp(cmdline, "reset") == 0) {
+        posEkfProfReset();
+        cliPrintLine("ekfprof reset");
+        return;
+    }
+    cliPrintLine("slot n min_us mean_us max_us");
+    for (int i = 0; i < POS_EKF_PROF_N; i++) {
+        const posEkfProfSlot_t *s = &posEkfProf[i];
+        const uint32_t mn = s->n ? s->min * 10u / POS_EKF_PROF_MHZ : 0;
+        const uint32_t mx = s->max * 10u / POS_EKF_PROF_MHZ;
+        const uint32_t me = s->n ? (uint32_t)(s->sum * 10u / POS_EKF_PROF_MHZ / s->n) : 0;
+        cliPrintLinef("%s %u %u.%u %u.%u %u.%u", posEkfProfName(i), (unsigned)s->n, (unsigned)(mn / 10), (unsigned)(mn % 10),
+                      (unsigned)(me / 10), (unsigned)(me % 10), (unsigned)(mx / 10), (unsigned)(mx % 10));
+    }
+    cliPrintLinef("hist_us <20 20-30 30-40 40-50 50-75 75-100 100-150 >=150: %u %u %u %u %u %u %u %u",
+                  (unsigned)posEkfProfHist[0], (unsigned)posEkfProfHist[1], (unsigned)posEkfProfHist[2],
+                  (unsigned)posEkfProfHist[3], (unsigned)posEkfProfHist[4], (unsigned)posEkfProfHist[5],
+                  (unsigned)posEkfProfHist[6], (unsigned)posEkfProfHist[7]);
+    cliPrintLinef("worst items 0x%04x cost %u", (unsigned)posEkfProfWorstItems, (unsigned)posEkfProfWorstCost);
+}
+#endif
+
 static void cliTasks(const char *cmdName, char *cmdline)
 {
     UNUSED(cmdName);
@@ -6625,6 +6654,9 @@ const clicmd_t cmdTable[] = {
 #endif
     CLI_COMMAND_DEF("status", "show status", NULL, cliStatus),
     CLI_COMMAND_DEF("tasks", "show task stats", NULL, cliTasks),
+#ifdef USE_POS_EKF_PROF
+    CLI_COMMAND_DEF("ekfprof", "position EKF cycle profile", "[reset]", cliEkfProf),
+#endif
 #ifdef USE_TIMER_MGMT
     CLI_COMMAND_DEF("timer", "show/set timers", "<> | <pin> list | <pin> [af<alternate function>|none|<option(deprecated)>] | list | show", cliTimer),
 #endif

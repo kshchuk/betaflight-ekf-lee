@@ -21,6 +21,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "platform.h"
 
@@ -41,6 +42,9 @@
 #include "flight/imu.h"
 #include "flight/pos_ekf.h"
 #include "flight/pos_ekf_link.h"
+#ifdef USE_POS_EKF_PROF
+#include "flight/pos_ekf_prof.h"
+#endif
 #include "flight/pos_loop.h"
 #include "flight/pos_loop_core.h"
 #include "pg/pg.h"
@@ -61,6 +65,61 @@ static float accSum[3];
 static uint16_t gyroCount, accCount;
 static float gyroLast[3], accLast[3];
 static timeUs_t lastTaskUs;
+
+#ifdef USE_POS_EKF_PROF
+posEkfProfSlot_t posEkfProf[POS_EKF_PROF_N];
+uint32_t posEkfProfHist[POS_EKF_PROF_HIST_N];
+uint16_t posEkfProfWorstItems;
+uint32_t posEkfProfWorstCost;
+uint32_t posEkfProfT0;
+bool posEkfProfInItem;
+
+static const char *const profNames[POS_EKF_PROF_N] = {
+    [POS_EKF_PROF_TASK] = "TASK", [POS_EKF_PROF_LINK_PRE] = "LINK_PRE", [POS_EKF_PROF_PRED] = "PRED",
+    [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_COV1] = "I_COV1", [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_COV2] = "I_COV2",
+    [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_PU] = "I_PU", [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_IMPACT] = "I_IMPACT",
+    [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_FLUSH] = "I_FLUSH", [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_YAW] = "I_YAW",
+    [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_XYG] = "I_XYG", [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_XYF] = "I_XYF",
+    [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_Z] = "I_Z", [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_TILT] = "I_TILT",
+    [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_DRAG] = "I_DRAG", [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_GROUND] = "I_GROUND",
+    [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_CORR] = "I_CORR", [POS_EKF_PROF_ITEM0 + POS_EKF_ITEM_XYF2] = "I_XYF2",
+    [POS_EKF_PROF_BUILDH] = "BUILDH", [POS_EKF_PROF_PHT] = "PHT", [POS_EKF_PROF_FUSE] = "FUSE",
+    [POS_EKF_PROF_HISTCORR] = "HISTCORR", [POS_EKF_PROF_COVCLAMP] = "COVCLAMP", [POS_EKF_PROF_CAP] = "CAP",
+    [POS_EKF_PROF_FIXQ] = "FIXQ", [POS_EKF_PROF_PFLUSH_EXT] = "PFLUSH_EXT", [POS_EKF_PROF_LINK_POST] = "LINK_POST",
+};
+
+const char *posEkfProfName(int slot)
+{
+    return slot >= 0 && slot < POS_EKF_PROF_N && profNames[slot] ? profNames[slot] : "?";
+}
+
+void posEkfProfReset(void)
+{
+    memset(posEkfProf, 0, sizeof(posEkfProf));
+    memset(posEkfProfHist, 0, sizeof(posEkfProfHist));
+    posEkfProfWorstItems = 0;
+    posEkfProfWorstCost = 0;
+}
+
+static void profTaskEnd(uint32_t t0, const posEkf_t *e)
+{
+    const uint32_t now = getCycleCounter();
+    posEkfProfAdd(POS_EKF_PROF_LINK_POST, now - posEkfProfT0);
+    const uint32_t d = now - t0;
+    const bool worst = d > posEkfProf[POS_EKF_PROF_TASK].max;
+    posEkfProfAdd(POS_EKF_PROF_TASK, d);
+    if (worst) {
+        posEkfProfWorstItems = e->lastItems;
+        posEkfProfWorstCost = e->lastCost;
+    }
+    static const uint8_t edgeUs[POS_EKF_PROF_HIST_N - 1] = { 20, 30, 40, 50, 75, 100, 150 };
+    int b = 0;
+    while (b < POS_EKF_PROF_HIST_N - 1 && d >= edgeUs[b] * POS_EKF_PROF_MHZ) {
+        b++;
+    }
+    posEkfProfHist[b]++;
+}
+#endif
 static void paramsFromConfig(posEkfParams_t *p)
 {
     posEkfParamsFromScaled(p, &posEkfConfig()->s);
@@ -119,6 +178,10 @@ void posEkfTask(timeUs_t currentTimeUs)
     if (!active) {
         return;
     }
+#ifdef USE_POS_EKF_PROF
+    const uint32_t profT0 = getCycleCounter();
+    posEkfProfT0 = profT0;
+#endif
     const float dt = lastTaskUs ? constrainf(cmpTimeUs(currentTimeUs, lastTaskUs) * 1e-6f, 0.0005f, 0.05f)
                                 : 1.0f / posEkfRateHz();
     lastTaskUs = currentTimeUs;
@@ -163,6 +226,9 @@ void posEkfTask(timeUs_t currentTimeUs)
     DEBUG_SET(DEBUG_POS_EKF, 5, lrintf(e->dragInnov[0] * 100.0f));
     DEBUG_SET(DEBUG_POS_EKF, 6, lrintf(e->dragInnov[1] * 100.0f));
     DEBUG_SET(DEBUG_POS_EKF, 7, lrintf(RADIANS_TO_DEGREES(posEkfTiltDiff(e, rMat)) * 10.0f));
+#ifdef USE_POS_EKF_PROF
+    profTaskEnd(profT0, e);
+#endif
 }
 
 #endif // USE_POS_LOOP

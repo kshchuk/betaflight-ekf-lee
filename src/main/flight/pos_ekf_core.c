@@ -42,6 +42,9 @@
 #include <string.h>
 
 #include "flight/pos_ekf_core.h"
+#ifdef USE_POS_EKF_PROF
+#include "flight/pos_ekf_prof.h"
+#endif
 
 #define GRAV                    9.80665f
 #define PI_F                    3.14159265358979f
@@ -220,6 +223,9 @@ static inline uint32_t fbits(float x)
 
 static void covClamp(posEkf_t *e)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_COVCLAMP);
+#endif
     const posEkfParams_t *prm = &e->p;
     static const float lo[5] = { 1e-6f, 1e-6f, 1e-7f, 1e-6f, 1e-9f };
     const float hi[5] = { 100.0f, 4.0f, 10.0f, sq(prm->accBiasMax), sq(prm->gyroBiasMax) };
@@ -327,6 +333,9 @@ static void histGet(const posEkf_t *e, int k, float p[3], float *psiCorr)
 // the past follows an injected correction made now (lastUs): dp - T dv - T^2/2 c at age T
 static void histCorrect(posEkf_t *e, const float dp[3], const float dv[3], const float c[3], float dpsi)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_HISTCORR);
+#endif
     if (e->histCount == 0) {
         return;
     }
@@ -359,6 +368,9 @@ typedef struct {
 
 static bool capLocate(const posEkf_t *e, uint32_t captureUs, uint32_t arrivalUs, cap_t *c)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_CAP);
+#endif
     c->D = 0.0f;
     c->fr = 0.0f;
     c->k0 = -1;
@@ -402,6 +414,9 @@ static bool capLocate(const posEkf_t *e, uint32_t captureUs, uint32_t arrivalUs,
 
 static void capPos(const posEkf_t *e, const cap_t *c, float pc[3])
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_CAP);
+#endif
     if (c->k0 < 0) {
         memcpy(pc, e->pos, 3 * sizeof(float));
         return;
@@ -422,6 +437,9 @@ static void capPos(const posEkf_t *e, const cap_t *c, float pc[3])
 // interpolated, one atan2f, plus the interpolated correction
 static float capPsi(const posEkf_t *e, const cap_t *c)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_CAP);
+#endif
     if (c->k0 < 0) {
         return atan2f(e->R[1][0], e->R[0][0]);
     }
@@ -472,6 +490,9 @@ static void xyfFuse(posEkf_t *e);
 
 static inline void pHt(posEkf_t *e, const hRow_t *H, float h[POS_EKF_N])
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_PHT);
+#endif
     pFlush(e);              // (a deferred covariance update first: P is read)
     const float *P = &e->P[0][0];
     const float v0 = H->val[0];
@@ -500,6 +521,9 @@ static inline void pHt(posEkf_t *e, const hRow_t *H, float h[POS_EKF_N])
 static bool scalarFuseH(posEkf_t *e, const hRow_t *H, const float h[POS_EKF_N], float y, float Rm, float gate2,
                         uint16_t freeze, float dx[POS_EKF_N], float *nis)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_FUSE);
+#endif
     float K[POS_EKF_N];
     const float S = hDot(H, h) + Rm;
     const float inn = y - hDot(H, dx);
@@ -547,6 +571,9 @@ static bool scalarFuse(posEkf_t *e, const hRow_t *H, float y, float Rm, float ga
 static bool fuse2(posEkf_t *e, const hRow_t *H0, const float h0[POS_EKF_N], const hRow_t *H1, const float h1[POS_EKF_N],
                   const float y[2], float Rm, uint16_t freeze, float dx[POS_EKF_N])
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_FUSE);
+#endif
     const float s00 = hDot(H0, h0) + Rm, s11 = hDot(H1, h1) + Rm, s01 = hDot(H0, h1);
     const float det = s00 * s11 - s01 * s01;
     if (!(det > 0.0f)) {
@@ -1207,6 +1234,9 @@ static float fixBudget(const posEkfParams_t *prm, float gateVel, float T)
 // dp_i(tc) = dp_i - D dv_i - D^2/2 ([Rf]x dth + R dba)_i
 static void buildHpos(const posEkf_t *e, int i, float D, hRow_t *H)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_BUILDH);
+#endif
     H->idx[0] = (uint8_t)(IP + i);
     H->val[0] = 1.0f;
     if (!(D > 0.0f)) {
@@ -1231,6 +1261,9 @@ static void buildHpos(const posEkf_t *e, int i, float D, hRow_t *H)
 // dpsi = dth_z - b_z (b_x dth_x + b_y dth_y) / (b_x^2 + b_y^2), b = body x axis in W; dth(tc) = dth + D R dbg
 static void buildHyaw(const posEkf_t *e, float D, hRow_t *H)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_BUILDH);
+#endif
     float hv[3] = { 0.0f, 0.0f, 1.0f };
     const float bx = e->R[0][0], by = e->R[1][0], bz = e->R[2][0];
     const float n = bx * bx + by * by;
@@ -1683,6 +1716,9 @@ static void fixStage(posEkf_t *e)
 bool posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, bool hasYaw, float yaw,
                    uint32_t captureUs, float sigma, uint32_t nowUs)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_FIXQ);
+#endif
     const uint8_t mask = (uint8_t)(chanMask & (POS_EKF_FIX_XY | POS_EKF_FIX_Z));
     if (!hasYaw && !mask) {
         e->lastFixFlags = 0;
@@ -1771,6 +1807,9 @@ static void covStage2(posEkf_t *e)
 // P with the covariance step and the measurement update that are deferred applied (whatever reads or writes P calls it)
 static void pFlush(posEkf_t *e)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(posEkfProfInItem ? POS_EKF_PROF_NONE : POS_EKF_PROF_PFLUSH_EXT);
+#endif
     if (e->covPend) {
         covStage2(e);
     }
@@ -1870,6 +1909,9 @@ static int nextItem(posEkf_t *e)
 
 static void runItem(posEkf_t *e, int item)
 {
+#ifdef USE_POS_EKF_PROF
+    POS_EKF_PROF_SCOPE(POS_EKF_PROF_ITEM0 + item);
+#endif
     switch (item) {
     case POS_EKF_ITEM_COV1: covStage1(e); break;
     case POS_EKF_ITEM_COV2: covStage2(e); break;
@@ -1890,6 +1932,9 @@ static void runItem(posEkf_t *e, int item)
 
 void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
 {
+#ifdef USE_POS_EKF_PROF
+    const uint32_t profT0 = getCycleCounter();
+#endif
     const posEkfParams_t *prm = &e->p;
     const float dt = in->dt;
     if (!(dt > 1e-6f) || !(dt < 1.0f)) {
@@ -1998,6 +2043,10 @@ void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
     e->credit = minu(e->credit + (uint32_t)(POS_EKF_CALL_RATE * scale), (uint32_t)(POS_EKF_CALL_BANK * scale));
     uint32_t spent = 0;
     e->lastItems = 0;
+#ifdef USE_POS_EKF_PROF
+    posEkfProfAdd(POS_EKF_PROF_PRED, getCycleCounter() - profT0);
+    posEkfProfInItem = true;
+#endif
     for (;;) {
         const int item = nextItem(e);
         if (item == POS_EKF_ITEM_NONE) {
@@ -2012,6 +2061,9 @@ void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
         spent += cost;
         e->lastItems |= (uint16_t)(1u << item);
     }
+#ifdef USE_POS_EKF_PROF
+    posEkfProfInItem = false;
+#endif
     e->lastCost = POS_EKF_PRED_COST + spent;
 }
 

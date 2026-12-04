@@ -22,6 +22,9 @@
 #include <string.h>
 
 #include "flight/pos_ekf_link.h"
+#ifdef USE_POS_EKF_PROF
+#include "flight/pos_ekf_prof.h"
+#endif
 
 #define DEG2RAD     0.017453292519943295f
 
@@ -331,7 +334,13 @@ void posEkfLinkStep(posEkfLink_t *l, const posEkfLinkIn_t *in)
     posEkfInput_t u;
     syncWrites(l);
     posEkfLinkInput(l, in, &u);
+#ifdef USE_POS_EKF_PROF
+    posEkfProfAdd(POS_EKF_PROF_LINK_PRE, getCycleCounter() - posEkfProfT0);
+#endif
     posEkfPredict(&l->ekf, &u);
+#ifdef USE_POS_EKF_PROF
+    posEkfProfT0 = getCycleCounter();
+#endif
     l->lastStepUs = in->nowUs;
     l->lastCost = l->ekf.lastCost + POS_EKF_LINK_COST;
     if (l->ekf.fixSeq != l->fixSeqSeen) {
