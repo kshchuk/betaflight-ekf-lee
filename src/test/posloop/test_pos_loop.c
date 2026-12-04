@@ -230,6 +230,8 @@ static bool ekfMode;
 static int ekfEvery = 2;            // sim steps (2 ms) per EKF step: 2 = 250 Hz
 static posEkfLink_t ekfLink;
 static bool ekfMatched;             // the EKF's rotor-drag model set to the plant's (0.5 1/s, no offset)
+// the cost model's total of every EKF task call the closed loops made (the link's step: the nominal step, the work items and the mirror)
+static struct { uint32_t max, maxFast, calls, over; double sum; } ekfCost;
 #endif
 
 // SC_FAULT: what the vision reports from simFault.t0 on (the 20261203 real flights' failures and the HIL presets')
@@ -548,6 +550,13 @@ static int simRun(posLoopAtt_e att, int scenario, simLog_t *log, bool verbose)
             }
             eN = 0;
             posEkfLinkStep(&ekfLink, &in);
+            ekfCost.calls++;
+            ekfCost.sum += ekfLink.lastCost;
+            ekfCost.max = ekfLink.lastCost > ekfCost.max ? ekfLink.lastCost : ekfCost.max;
+            // (a task slower than POS_EKF_SLOW_DT gets the work items' budget in proportion to its period: the 150 Hz runs)
+            const float scale = fmaxf(1.0f, ekfLink.ekf.dtAvg / POS_EKF_SLOW_DT);
+            ekfCost.over += ekfLink.lastCost > POS_EKF_PRED_COST + POS_EKF_LINK_COST + (uint32_t)(POS_EKF_CALL_BUDGET * scale);
+            ekfCost.maxFast = ekfLink.ekf.dtAvg <= 1.25f * POS_EKF_SLOW_DT && ekfLink.lastCost > ekfCost.maxFast ? ekfLink.lastCost : ekfCost.maxFast;
         }
 #endif
         posLoopInput_t pin = { .dt = dt, .nowUs = now,
@@ -1467,6 +1476,13 @@ int main(int argc, char **argv)
     testTakeoff();
     testTakeoffHil();
     testEkfCompare();
+    // HIL: the EKF task blocked arming (ARMING_DISABLED_LOAD) by overrunning the time the scheduler anticipated in 25 % of its
+    // calls (up to 224 us): over every closed-loop run above (the real and HIL airframes, bad fixes, the 194 Hz task with
+    // jitter, take-offs) no call may cost more than the nominal step, the budget of work items and the link's own work
+    printf("EKF task, %u calls of the closed loops: cost model max %u (%u at the 194 Hz tasks and faster), mean %.0f instructions (bound %u, more only for tasks slower than %.0f Hz)\n",
+           ekfCost.calls, ekfCost.max, ekfCost.maxFast, ekfCost.calls ? ekfCost.sum / ekfCost.calls : 0.0,
+           POS_EKF_PRED_COST + POS_EKF_CALL_BUDGET + POS_EKF_LINK_COST, 1.0f / POS_EKF_SLOW_DT);
+    CHECK(ekfCost.calls > 100000 && ekfCost.over == 0, "EKF task calls above the cost bound: %u of %u (max %u)", ekfCost.over, ekfCost.calls, ekfCost.max);
 #endif
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
