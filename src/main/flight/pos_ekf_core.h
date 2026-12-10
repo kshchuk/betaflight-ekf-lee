@@ -146,7 +146,7 @@
 #endif
 #define POS_EKF_PRED_COST       540     // (the nominal step, the window sums and the scheduling)
 #define POS_EKF_CYCLES_PER_INSTR_X4 8   // the deadline's cycles per modelled instruction x 4 (2.0: flash code at 17 ns, CCM code ~1.5)
-#define POS_EKF_DEADLINE_SKIPS  8       // calls without an item (held back by the deadline) after which one runs anyway
+#define POS_EKF_DEADLINE_DEFER  4       // times in a row the deadline may hold one item back; then it runs anyway (counted per item)
 #define POS_EKF_AUX_SKIP        3       // fix stages that may overtake a waiting anchor / drag / ground item
 #ifndef POS_EKF_REF_DT
 #define POS_EKF_REF_DT          0.00125f
@@ -418,7 +418,7 @@ typedef struct posEkf_s {
     uint32_t steps;
     uint32_t t0Cycles, deadlineCycles;      // of the call's input
     uint16_t deadlineCuts;      // calls in which an item that the budget allowed was held back by the deadline
-    uint8_t deadlineSkips;      // consecutive calls that ran no item for it (an item is run after POS_EKF_DEADLINE_SKIPS of them)
+    uint8_t deadlineDefer[POS_EKF_ITEM_N];  // per item: how often the deadline held it back since it last ran (it runs at POS_EKF_DEADLINE_DEFER)
     uint16_t evGen;             // counts the fix stages and impacts that ran (the counters the link mirrors changed)
     uint16_t pGen;              // counts the changes of P (the link takes the covariance part of its mirror after one)
 } posEkf_t;

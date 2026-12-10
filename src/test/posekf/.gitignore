@@ -1,2 +1,3 @@
 test_pos_ekf
 test_pos_ekf_fastmath
+test_pos_ekf_deadline

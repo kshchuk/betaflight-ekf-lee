@@ -49,6 +49,9 @@
 #include "platform.h"
 #include "drivers/system.h"
 #define POS_EKF_CYCLES()    getCycleCounter()
+#elif defined(POS_EKF_TEST_CYCLES)      // the host test of the deadline gate (test_pos_ekf_deadline.c) provides the counter
+extern uint32_t posEkfTestCycles(void);
+#define POS_EKF_CYCLES()    posEkfTestCycles()
 #endif
 
 // the profile build's counters do not fit the CCM code region together with everything else: the cold per-fix clamp stays in the flash there
@@ -2416,18 +2419,19 @@ EKF_FAST_CODE void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
         }
 #ifdef POS_EKF_CYCLES
         // the deadline (the firmware): the item must end before it, by the model's cost at the calibrated cycles per instruction.
-        // The work waits for the next call; after POS_EKF_DEADLINE_SKIPS calls that ran nothing for it, an item runs anyway
-        if (e->deadlineCycles && !(spent == 0 && e->deadlineSkips >= POS_EKF_DEADLINE_SKIPS) &&
+        // The work waits for the next call. An item the deadline held back POS_EKF_DEADLINE_DEFER times runs anyway: the count is
+        // the item's own and only its own run resets it (cheap items running in between must not keep a big one waiting for good)
+        if (e->deadlineCycles && e->deadlineDefer[item] < POS_EKF_DEADLINE_DEFER &&
             (uint32_t)(POS_EKF_CYCLES() - e->t0Cycles) + ((cost * POS_EKF_CYCLES_PER_INSTR_X4) >> 2) > e->deadlineCycles) {
             e->deadlineCuts++;
-            e->deadlineSkips = (uint8_t)(spent == 0 ? e->deadlineSkips + 1 : e->deadlineSkips);
+            e->deadlineDefer[item]++;
             break;
         }
 #endif
         POS_EKF_ITEM_BEGIN(item);
         runItem(e, item);
         POS_EKF_ITEM_END(item);
-        e->deadlineSkips = 0;
+        e->deadlineDefer[item] = 0;
         e->credit -= cost;
         spent += cost;
         e->lastItems |= 1u << item;
