@@ -128,6 +128,8 @@ typedef struct altLoopParams_s {
     // failsafe
     float cmdTimeout;       // s
     float fixTimeout;       // s
+    float takeoffFixTimeout;    // s without a fused fix, in the take-off window, that lands it at once (0 = off)
+    float takeoffSettle;    // s: the take-off window runs from the lift-off to the commanded height reached + this
     float cmdRecover;       // s: a host back within this long into a failsafe landing flies on (later: latched)
     // vision consistency in flight (est.strict): the gate's prediction variance is never more than the IMU's error
     // budget since the last fused fix allows, fixBudget(T) = fixSigma^2 + (gateVel T)^2 + (gateAcc T^2 / 2)^2,
@@ -237,6 +239,10 @@ typedef struct altLoopCore_s {
     float vzSlow;           // m/s: 50 ms mean climb rate (before an impact)
     float accFloorLpf;      // m/s^2: 50 ms mean corrected vertical acceleration (the floor's push)
     float blindTime;        // s of landing without vision
+    float takeoffSettled;   // s since the take-off reached the commanded height
+    float thrLiftoff;       // thrust at the lift-off: it lifted, so the hover thrust is not above it
+    bool takeoffWindow;     // lift-off .. commanded height + takeoffSettle
+    bool takeoffAbort;      // the fixes went in the take-off window: landing, latched
     float rpmHover;         // learnt in flight, 0 = unknown
     float accCorr;          // m/s^2 last bias-corrected vertical acceleration
     uint16_t liftoffs, touchdowns;

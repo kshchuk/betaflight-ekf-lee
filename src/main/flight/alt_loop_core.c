@@ -95,6 +95,8 @@ void altLoopParamsDefaults(altLoopParams_t *p)
     p->blindThrMax = 0.92f;
     p->cmdTimeout = 0.8f;           // a stalled host (0.2-0.4 s) plus a lost frame must not land it
     p->fixTimeout = 1.5f;
+    p->takeoffFixTimeout = 0.3f;
+    p->takeoffSettle = 2.0f;
     p->cmdRecover = 2.0f;
     p->gateVel = 0.05f;
     p->gateAcc = 0.3f;
@@ -532,6 +534,7 @@ static void disengage(altLoopCore_t *c)
     c->guard = ALT_GUARD_NONE;
     c->engageLatch = true;
     c->integ = 0.0f;
+    c->takeoffWindow = c->takeoffAbort = false;
 }
 
 // touchdown while descending: thrust below hover without descent for landTime, or an impact near the floor followed
@@ -713,6 +716,22 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         if (in->rxFailsafe) {
             c->failsafe |= ALT_FS_RX;
         }
+        // the take-off window (lift-off .. the commanded height reached + takeoffSettle): the hover thrust and the
+        // climb rate are not settled yet, and a hold on the estimate alone climbs away blind (HIL 20261210 zig1, tk1:
+        // the ceiling within 2 s of the last fix). No fused fix for takeoffFixTimeout there: down at once, latched
+        if (c->state == ALT_STATE_FLY && c->takeoffWindow) {
+            if (c->takeoffSettled > 0.0f || e->x[0] >= c->cmdZRef - 0.05f) {
+                c->takeoffSettled += dt;
+            }
+            if (c->takeoffSettled > p->takeoffSettle || c->cmdLand) {
+                c->takeoffWindow = false;
+            } else if (p->takeoffFixTimeout > 0.0f &&
+                       (int32_t)(in->nowUs - e->lastFixUs) > (int32_t)(p->takeoffFixTimeout * 1e6f)) {
+                c->failsafe |= ALT_FS_FIX;
+                c->takeoffAbort = true;
+                c->takeoffWindow = false;
+            }
+        }
     }
     guards(c, in, dt);
 
@@ -797,6 +816,10 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             e->P[2][2] = maxf(e->P[2][2], sq(p->biasTakeoffSigma));
             e->P[1][1] = maxf(e->P[1][1], sq(0.3f));     // it has been climbing for a while: let the fixes say how fast
             c->liftoffs++;
+            c->takeoffWindow = true;
+            c->takeoffAbort = false;
+            c->takeoffSettled = 0.0f;
+            c->thrLiftoff = c->thrOut * maxf(in->cosTilt, 0.7f);
             setState(c, ALT_STATE_FLY);
         } else {
             c->flags |= ALT_FLAG_LANDED;
@@ -850,7 +873,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
 
     case ALT_STATE_LAND:
         if (c->failsafe && !(c->failsafe & ~(ALT_FS_FIX | ALT_FS_CMD)) && fixOk && cmdOk && !c->cmdLand &&
-            (!(c->failsafe & ALT_FS_CMD) || c->stateTime < p->cmdRecover)) {
+            !c->takeoffAbort && (!(c->failsafe & ALT_FS_CMD) || c->stateTime < p->cmdRecover)) {
             // the camera and the host are back and the host never asked to land: fly on (the Mac recovers rather
             // than gives up). A host silent into the landing for longer than cmdRecover stays latched.
             c->failsafe = 0;
@@ -868,9 +891,12 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             c->blindTime += dt;
             const float k = 1.0f / maxf(in->cosTilt, 0.7f);
             // (a guard's trip: the climb rate is suspect, the band's top under hover at once)
-            const float top = (c->failsafe & ALT_FS_GUARD) ? p->blindThrMax
-                                                           : 1.0f - (1.0f - p->blindThrMax) * minf(1.0f, c->blindTime / 3.0f);
-            c->thrOut = clampf(c->thrOut, p->blindThrMin * c->hover.thr * k, top * c->hover.thr * k);
+            // (the fixes gone in the take-off window: the same, and under the thrust that lifted it if the hover
+            // estimate is still above that)
+            const bool sure = (c->failsafe & ALT_FS_GUARD) || c->takeoffAbort;
+            const float top = sure ? p->blindThrMax : 1.0f - (1.0f - p->blindThrMax) * minf(1.0f, c->blindTime / 3.0f);
+            const float hover = c->takeoffAbort ? minf(c->hover.thr, c->thrLiftoff) : c->hover.thr;
+            c->thrOut = clampf(c->thrOut, p->blindThrMin * hover * k, top * hover * k);
         }
         // blind, the touchdown detector has only a dead-reckoned climb rate and bias (20261203_030345: 6.6 s skidding
         // on the floor at the band's top, the estimate 11 m under it); by blindLandMax the band has long brought it down

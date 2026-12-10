@@ -994,7 +994,10 @@ static int hilTakeoffRunsEx(float hover, float ekfHz, float lat, float gap0, flo
         }
         simLog_t L;
         simRun(POS_ATT_RATE, SC_TAKEOFF, &L, false);
-        bad += hilTakeoffOk(&L, maxFly, maxErr) ? 0 : 1;
+        // a gap from the lift-off is past takeoffFixTimeout: the take-off window lands it at once, no climb-away
+        const bool ok = gap0 > 0.0f ? (L.altFs & ALT_FS_FIX) && L.altState != ALT_STATE_FLY && L.zTrueMax < 0.4f
+                                    : hilTakeoffOk(&L, maxFly, maxErr);
+        bad += ok ? 0 : 1;
         *zMax = fmaxf(*zMax, L.zTrueMax);
         *zErr = fmaxf(*zErr, L.zErrMax);
         *delay = fmaxf(*delay, L.tFly > 0.0f ? L.tFly - L.tLift : 9.0f);
@@ -1029,15 +1032,15 @@ static void testTakeoffHil(void)
     }
     CHECK(bad == 0, "HIL take-off with the true hover 0.33 to 0.47 against the 0.40 guess");
     // the board's worst: fixes 0.24 s old (fix_delay 0.15-0.24 s), true hover 0.35 (it left the floor at 0.36 thrust), and in the
-    // second run the camera sees nothing for 0.5 s from just before the lift-off, so the first fixes of the climb arrive in the
-    // climb. The unfixed EKF flew to 2.5 m and 5 m; the KF follows the fixes (0.85 m in the second)
+    // second run the camera sees nothing for 0.5 s from just before the lift-off. The unfixed EKF flew to 2.5 m and 5 m and the
+    // KF to 0.85 m on the fixes of the climb; with the take-off window (no fix for 0.3 s after the lift-off) it lands at once
     bad = hilTakeoffRunsEx(0.35f, 0.0f, 0.24f, 0.0f, 0.6f, 0.5f, 4, &zMax, &zErr, &delay);
     printf("   fixes 0.24 s old, true hover 0.35: highest %.3f m, height error %.3f m, lift-off to FLY %.2f s\n", zMax, zErr, delay);
     CHECK(bad == 0, "HIL take-off, fixes 0.24 s old, true hover 0.35 against the 0.40 guess");
     bad = hilTakeoffRunsEx(0.35f, 0.0f, 0.24f, 2.65f, 0.9f, 1.0f, 4, &zMax, &zErr, &delay);
-    printf("   ... and the first fixes only in the climb (0.5 s without vision from the lift-off): highest %.3f m, height error %.3f m, "
-           "lift-off to FLY %.2f s\n", zMax, zErr, delay);
-    CHECK(bad == 0, "HIL take-off, true hover 0.35, the first fixes arrive during the climb");
+    printf("   ... and 0.5 s without vision from the lift-off: highest %.3f m, height error %.3f m, lift-off to FLY %.2f s\n",
+           zMax, zErr, delay);
+    CHECK(bad == 0, "HIL take-off, true hover 0.35, no vision for 0.5 s from the lift-off: landed at once, under 0.4 m");
 #ifdef TEST_EKF
     if (ekfMode) {
         bad = 0;

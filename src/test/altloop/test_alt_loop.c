@@ -133,6 +133,7 @@ typedef struct {
     float visSigma;
     float visRate;          // Hz
     float visLossAt;        // s: vision stops (0 = never)
+    float visLossZ, visLossZFor;    // m: vision stops when the craft first gets this high (0 = never), for s (0 = for good)
     float visGapFrom, visGapTo; // s: vision pauses (0 = never)
     float cmdLossAt;        // s: host stops (0 = never)
     float cmdGapFrom, cmdGapTo; // s: the host stalls, no frames (0 = never)
@@ -183,6 +184,7 @@ static simResult_t runSim(const simCfg_t *s)
     fix_t ready[2];
     int readyN = 0;
     double nextVis = 0.5, nextFrame = 0.5;
+    float lossZT = 0.0f;
     float accSum = 0;
     int accN = 0;
     double sumZ = 0, sumZ2 = 0, sumE2 = 0;
@@ -239,7 +241,14 @@ static simResult_t runSim(const simCfg_t *s)
         if (gap && t >= nextVis) {
             nextVis += 1.0 / s->visRate;
         }
-        if (!gap && t >= nextVis && (s->visLossAt <= 0 || t < s->visLossAt) && visN < MAXQ) {
+        if (s->visLossZ > 0.0f && lossZT == 0.0f && z >= s->visLossZ) {
+            lossZT = t;
+        }
+        const bool lossZ = lossZT > 0.0f && (s->visLossZFor <= 0.0f || t < lossZT + s->visLossZFor);
+        if (lossZ && t >= nextVis) {
+            nextVis += 1.0 / s->visRate;
+        }
+        if (!gap && !lossZ && t >= nextVis && (s->visLossAt <= 0 || t < s->visLossAt) && visN < MAXQ) {
             const float lat = s->visLatMin + (float)urand() * (s->visLatMax - s->visLatMin);
             visQ[visN++] = (fix_t){ t + lat, z + s->visSigma * grand(), nowUs + (uint32_t)(2000 * grand()) };
             nextVis += 1.0 / s->visRate;
@@ -519,6 +528,31 @@ static void testTakeoffHoverGuessHigh(void)
               hoverTrue[i], r.vzPeakTakeoff);
         CHECK(r.zPeakTakeoff < 0.24f + 0.12f, "hover %.2f: take-off overshoot: peak %.3f m", hoverTrue[i], r.zPeakTakeoff);
         CHECK(fabsf(r.zMean - 0.24f) < 0.015f, "hover %.2f: then holds 0.24 m (%.3f)", hoverTrue[i], r.zMean);
+    }
+}
+
+// the fixes gone in the climb of the take-off (at 0.15 m, for good or for 1 s): the hover thrust and the climb rate are
+// not settled, a hold on the estimate alone climbs away. Down at once under hover thrust, also when the fixes return
+static void testTakeoffFixLoss(void)
+{
+    const struct { float hoverTrue, lossFor; } v[] = { { 0.42f, 0.0f }, { 0.32f, 0.0f }, { 0.36f, 0.0f }, { 0.42f, 1.0f },
+                                                       { 0.32f, 1.0f } };
+    for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+        simCfg_t s = baseCfg();
+        s.hoverTrue = v[i].hoverTrue;
+        s.visLossZ = 0.15f;
+        s.visLossZFor = v[i].lossFor;
+        s.duration = 14.0f;
+        s.holdFrom = 13.0f;
+        s.holdTo = 14.0f;
+        const simResult_t r = runSim(&s);
+        printf("fixes gone at 0.15 m in the take-off (hover %.2f, %s): peak z %.3f, touchdown %.2f s, lift-offs %d, "
+               "disarmed %d at %.2f, z at the end %.3f\n", v[i].hoverTrue, v[i].lossFor > 0.0f ? "back after 1 s" : "for good",
+               r.zPeakTakeoff, r.touchdownT, r.liftoffs, r.disarmed, r.disarmT, r.zAtEnd);
+        CHECK(r.zPeakTakeoff < 0.4f, "take-off fix loss, hover %.2f: no climb-away (peak %.3f m)", v[i].hoverTrue,
+              r.zPeakTakeoff);
+        CHECK(r.liftoffs == 1 && r.disarmed && r.zAtEnd < 0.01f && r.zCut < 0.02f,
+              "take-off fix loss, hover %.2f: landed and disarmed, motors stopped at z %.3f", v[i].hoverTrue, r.zCut);
     }
 }
 
@@ -820,6 +854,7 @@ int main(int argc, char **argv)
     testHostGapRecover();
     testTakeoffHostLoss();
     testTakeoffHoverGuessHigh();
+    testTakeoffFixLoss();
     testBlindBias();
     testRealFlights();
     printf("%d/%d checks passed\n", checks - failures, checks);
