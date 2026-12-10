@@ -1103,14 +1103,15 @@ static void testPolicy(void)
     CHECK(mz == POS_EKF_FIX_Z && h.e.xy.fused == xyFused && h.e.xy.lastRxUs == xyRx && h.e.z.lastRxUs != zRx && h.e.lastFixFlags == mz,
           "masked fix: mask %d xy fused %d (was %d) xy rx %u z rx %u", mz, h.e.xy.fused, xyFused, h.e.xy.lastRxUs, h.e.z.lastRxUs);
 
-    // a full queue drops the fix and says so
+    // a full queue: the newest fix replaces the waiting one (a stale fix is worse than none) and it counts as dropped
     hovInit(&h, &prm);
     hovSettle(&h, 5);
     const bool q1 = posEkfFix(&h.e, pz, false, 0, h.us, 0, h.us), q2 = posEkfFix(&h.e, pz, false, 0, h.us, 0, h.us);
     const bool q3 = posEkfFix(&h.e, pz, false, 0, h.us, 0, h.us);
-    CHECK(q1 && q2 && !q3 && h.e.fixDropped == 1 && posEkfFixPending(&h.e) == 2, "queue: %d %d %d dropped %d pending %d", q1, q2, q3, h.e.fixDropped, posEkfFixPending(&h.e));
+    const uint16_t seq0 = h.e.fixSeq;
+    CHECK(q1 && q2 && q3 && h.e.fixDropped == 1 && posEkfFixPending(&h.e) == 2, "queue: %d %d %d dropped %d pending %d", q1, q2, q3, h.e.fixDropped, posEkfFixPending(&h.e));
     hovSteps(&h, 40);
-    CHECK(posEkfFixPending(&h.e) == 0, "queue not drained");
+    CHECK(posEkfFixPending(&h.e) == 0 && h.e.fixSeq == (uint16_t)(seq0 + 2), "queue not drained: pending %d, %d completed", posEkfFixPending(&h.e), h.e.fixSeq - seq0);
 
     // dragScale 2 with rpm == dragRpmRef is dragScale 0; rpm 0 falls back to 1 (f_z / g)
     {

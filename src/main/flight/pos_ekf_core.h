@@ -353,7 +353,7 @@ typedef struct posEkf_s {
     // work spread over the predicts (one item per call): queued fixes, the pending drag / ground scalar
     posEkfFixSlot_t fq[POS_EKF_FIXQ];      // a ring: fqHead is the oldest, fqCount the queued
     uint8_t fqHead, fqCount;
-    uint16_t fixSeq, fixDropped;           // fixes completed (lastFixFlags is theirs), fixes refused for a full queue
+    uint16_t fixSeq, fixDropped;           // fixes completed (lastFixFlags is theirs), fixes dropped for a newer one (full queue)
     bool dragPend;
     uint8_t dragWin;
     float tiltAccDt;
@@ -433,7 +433,8 @@ void posEkfPredict(posEkf_t *e, const posEkfInput_t *in);
 bool posEkfPSettled(const posEkf_t *e);
 // the covariance with every deferred update applied (the host tests, the mirror read P as it is)
 void posEkfSyncCov(posEkf_t *e);
-// queue a fix (copies it, ~100 instructions): true if queued, false when the queue is full (fixDropped counts them).
+// queue a fix (copies it, ~100 instructions): true if queued. When the queue is full the oldest is in progress and the newest replaces
+// the waiting one (a stale fix is worse than none): fixDropped counts the replaced fix, false is not returned for it.
 // The result arrives asynchronously within a few predicts: fixSeq increments and lastFixFlags is the bitmask (1 xy,
 // 2 z, 4 yaw fused); the channel and yaw counters and lastInnov are updated as the stages run.
 bool posEkfFix(posEkf_t *e, const float pos[3], bool hasYaw, float yaw, uint32_t captureUs, float sigma,

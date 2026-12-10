@@ -2017,8 +2017,10 @@ EKF_COLD bool posEkfFixMask(posEkf_t *e, const float pos[3], uint8_t chanMask, b
         return true;
     }
     if (e->fqCount >= POS_EKF_FIXQ) {
+        // the queue is full: the oldest is in progress and completes, the waiting one is replaced by the newest (a stale fix is
+        // worse than none; it counts as dropped, not refused)
         e->fixDropped++;
-        return false;
+        e->fqCount--;
     }
     posEkfFixSlot_t *f = &e->fq[(e->fqHead + e->fqCount) % POS_EKF_FIXQ];
     e->fqCount++;
@@ -2210,8 +2212,9 @@ static EKF_FAST_CODE int fixItem(const posEkf_t *e)
     }
 }
 
-// the item to run next: the work already begun (pendingItem), the next covariance step, an impact, the flush when it is
-// overdue, the oldest fix's next stage, the flush, the anchor, drag, ground
+// the item to run next: the work already begun (pendingItem), the next covariance step, an impact, the flush when it is overdue, the
+// oldest fix's next stage (exempt from the deadline, see posEkfPredict; it follows the covariance step, which the delayed-state
+// update needs first), the flush, the anchor, drag, ground
 static EKF_FAST_CODE int nextItem(posEkf_t *e)
 {
     fixSettle(e);
@@ -2219,18 +2222,19 @@ static EKF_FAST_CODE int nextItem(posEkf_t *e)
     if (begun != POS_EKF_ITEM_NONE) {
         return begun;
     }
+    const bool flushDue = e->histNew >= POS_EKF_HIST_FLUSH;
+    const bool flushOverdue = e->histNew >= POS_EKF_HIST_FLUSH + 2;
+    const int aux = e->tiltPend ? POS_EKF_ITEM_TILT1 : (e->dragPend ? POS_EKF_ITEM_DRAG1 : (e->gndPend ? POS_EKF_ITEM_GROUND : POS_EKF_ITEM_NONE));
     if (e->blkDt >= POS_EKF_COV_DT) {
         return POS_EKF_ITEM_COV1A;
     }
     if (e->impactPend) {
         return POS_EKF_ITEM_IMPACT;
     }
-    const bool flushDue = e->histNew >= POS_EKF_HIST_FLUSH;
-    if (flushDue && (!e->fqCount || e->histNew >= POS_EKF_HIST_FLUSH + 2)) {
+    if (flushDue && (!e->fqCount || flushOverdue)) {
         return POS_EKF_ITEM_FLUSH;
     }
-    const int aux = e->tiltPend ? POS_EKF_ITEM_TILT1 : (e->dragPend ? POS_EKF_ITEM_DRAG1 : (e->gndPend ? POS_EKF_ITEM_GROUND : POS_EKF_ITEM_NONE));
-    if (e->fqCount) {
+    if (e->fqCount && !flushOverdue) {
         // the fix stages come first, but a stage that overtakes a waiting anchor / drag / ground update POS_EKF_AUX_SKIP
         // times lets it go first (a task that is slow for its fixes must still run the drag updates)
         if (aux == POS_EKF_ITEM_NONE || e->auxSkip < POS_EKF_AUX_SKIP) {
@@ -2244,6 +2248,16 @@ static EKF_FAST_CODE int nextItem(posEkf_t *e)
     }
     return aux;
 }
+
+_Static_assert(POS_EKF_FIXQ >= 2, "the newest fix replaces the waiting one, the oldest is in progress");
+
+#ifdef POS_EKF_CYCLES
+// the items of a vision fix: its stages and the covariance update that follows them
+static EKF_FAST_CODE bool isFixItem(int item)
+{
+    return (item >= POS_EKF_ITEM_PU1 && item <= POS_EKF_ITEM_CORR) || (item >= POS_EKF_ITEM_YAW1 && item <= POS_EKF_ITEM_Z3);
+}
+#endif
 
 static EKF_FAST_CODE void runItem(posEkf_t *e, int item)
 {
@@ -2419,9 +2433,11 @@ EKF_FAST_CODE void posEkfPredict(posEkf_t *e, const posEkfInput_t *in)
         }
 #ifdef POS_EKF_CYCLES
         // the deadline (the firmware): the item must end before it, by the model's cost at the calibrated cycles per instruction.
-        // The work waits for the next call. An item the deadline held back POS_EKF_DEADLINE_DEFER times runs anyway: the count is
-        // the item's own and only its own run resets it (cheap items running in between must not keep a big one waiting for good)
-        if (e->deadlineCycles && e->deadlineDefer[item] < POS_EKF_DEADLINE_DEFER &&
+        // The work waits for the next call. Not the vision fix's: while one is pending its stages and the covariance update run at
+        // once (a slice is at most POS_EKF_ITEM_MAX, the call's budget bounds the call): a fix that waits is a stale fix. Any other
+        // item the deadline held back POS_EKF_DEADLINE_DEFER times runs anyway: the count is the item's own and only its own run
+        // resets it (cheap items running in between must not keep a big one waiting for good)
+        if (e->deadlineCycles && !(e->fqCount && isFixItem(item)) && e->deadlineDefer[item] < POS_EKF_DEADLINE_DEFER &&
             (uint32_t)(POS_EKF_CYCLES() - e->t0Cycles) + ((cost * POS_EKF_CYCLES_PER_INSTR_X4) >> 2) > e->deadlineCycles) {
             e->deadlineCuts++;
             e->deadlineDefer[item]++;
