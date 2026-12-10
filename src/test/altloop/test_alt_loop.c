@@ -149,7 +149,7 @@ typedef struct {
     float hover;
     int liftoffs, touchdowns;
     float liftoffT, touchdownT, trueLiftT;
-    float zPeakTakeoff;
+    float zPeakTakeoff, vzPeakTakeoff;
     bool disarmed;
     float disarmT;
     float zAtEnd;
@@ -222,6 +222,9 @@ static simResult_t runSim(const simCfg_t *s)
         }
         if (t < s->holdFrom && z > r.zPeakTakeoff) {
             r.zPeakTakeoff = z;
+        }
+        if (t < s->holdFrom && vz > r.vzPeakTakeoff) {
+            r.vzPeakTakeoff = vz;
         }
         if (r.trueLiftT == 0.0f && z > 0.003f) {
             r.trueLiftT = t;
@@ -487,6 +490,36 @@ static void testTakeoffVisionGap(void)
     printf("vision gap in the take-off: lift-off %.2f s, disarmed %d, hold z %.3f\n", r.liftoffT, r.disarmed, r.zMean);
     CHECK(!r.disarmed && r.liftoffs == 1 && r.liftoffT > 2.0f, "a vision gap while spooling up restarts the take-off");
     CHECK(fabsf(r.zMean - 0.33f) < 0.01f, "then holds 0.33 m (%.3f)", r.zMean);
+}
+
+// the hover thrust guess of a fresh boot (alt_loop_hover) well above what the craft needs, with the fixes as late as
+// in the HIL runs (170-340 ms): it leaves the floor while the ramp is still below the guess. The accelerometer has to
+// call the lift-off there too, or the ramp runs on until two late fixes show it and the craft shoots up at over 1 m/s,
+// too fast for the camera (HIL 20261210 ff2..drop1r: VO lost at every take-off, one hit the ceiling)
+static void testTakeoffHoverGuessHigh(void)
+{
+    const float hoverTrue[] = { 0.32f, 0.36f };
+    for (unsigned i = 0; i < sizeof(hoverTrue) / sizeof(hoverTrue[0]); i++) {
+        simCfg_t s = baseCfg();
+        s.hoverTrue = hoverTrue[i];
+        s.zRef = 0.24f;
+        s.visLatMin = 0.10f;
+        s.visLatMax = 0.20f;
+        s.linkMin = 0.07f;
+        s.linkMax = 0.14f;
+        s.duration = 20.0f;
+        s.holdFrom = 10.0f;
+        s.holdTo = 20.0f;
+        const simResult_t r = runSim(&s);
+        printf("hover guess 0.40 for a true %.2f: lift-off seen %.0f ms late, take-off peak vz %.2f m/s, peak z %.3f, "
+               "hold z %.3f, hover %.3f\n", hoverTrue[i], 1000.0f * (r.liftoffT - r.trueLiftT), r.vzPeakTakeoff,
+               r.zPeakTakeoff, r.zMean, r.hover);
+        CHECK(r.liftoffs == 1 && !r.disarmed, "hover %.2f: one lift-off (%d)", hoverTrue[i], r.liftoffs);
+        CHECK(r.vzPeakTakeoff < 0.6f, "hover %.2f: the take-off stays slow enough for the camera (peak %.2f m/s)",
+              hoverTrue[i], r.vzPeakTakeoff);
+        CHECK(r.zPeakTakeoff < 0.24f + 0.12f, "hover %.2f: take-off overshoot: peak %.3f m", hoverTrue[i], r.zPeakTakeoff);
+        CHECK(fabsf(r.zMean - 0.24f) < 0.015f, "hover %.2f: then holds 0.24 m (%.3f)", hoverTrue[i], r.zMean);
+    }
 }
 
 // the host gone (no commands, no fixes) during the take-off, before or just after the true lift-off that the loop
@@ -786,6 +819,7 @@ int main(int argc, char **argv)
     testHostStall();
     testHostGapRecover();
     testTakeoffHostLoss();
+    testTakeoffHoverGuessHigh();
     testBlindBias();
     testRealFlights();
     printf("%d/%d checks passed\n", checks - failures, checks);

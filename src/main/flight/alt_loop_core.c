@@ -766,10 +766,12 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             setState(c, ALT_STATE_GROUND);      // a vision gap before lift-off: back to idle, it may start again
             break;
         }
-        // the accelerometer alone, once the thrust is at the hover estimate (it cannot lift before; below, the offset
-        // model's error would integrate into a fake climb): a lift-off shows here before the camera, 100-200 ms late
-        if (c->thrOut * maxf(in->cosTilt, 0.7f) >= c->hover.thr) {
-            c->vzFree += c->accCorr * dt;
+        // the accelerometer alone, once the thrust could lift it (liftoffThrFrac of the hover estimate: a fresh boot's
+        // guess may be a quarter too high, and then it leaves the floor well below the guess; further below, the
+        // offset model's error would integrate into a fake climb): a lift-off shows here before the camera, 100-200 ms
+        // late
+        if (c->thrOut * maxf(in->cosTilt, 0.7f) >= p->liftoffThrFrac * c->hover.thr) {
+            c->vzFree = maxf(c->vzFree + c->accCorr * dt, 0.0f);     // the floor: it cannot sink
             c->zFree += c->vzFree * dt;
         } else {
             c->vzFree = c->zFree = 0.0f;
