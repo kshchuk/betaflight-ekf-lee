@@ -268,3 +268,22 @@ SECTIONS
 
   .ARM.attributes 0 : { *(.ARM.attributes) }
 }
+
+/*
+ * The CCM SRAM is 32K: the I-bus at 0x10000000 and its alias on the D-bus at 0x20018000, the same cells. CCM_CODE (code, copied
+ * at startup) is at 0x10001000 = 0x20019000 on the D-bus, so no RAM / DMA_RAM / bss / heap / stack may reach into it. The memory
+ * regions must be laid out with no overlap in either view, and what really got placed in RAM must end below the CCM code.
+ */
+_ccm_ibus_base = 0x10000000;
+_ccm_dbus_base = 0x20018000;
+_ccm_code_dbus_start = ORIGIN(CCM_CODE) - _ccm_ibus_base + _ccm_dbus_base;
+_ccm_code_dbus_end = _ccm_code_dbus_start + LENGTH(CCM_CODE);
+ASSERT(ORIGIN(CCM_CODE) >= _ccm_ibus_base && ORIGIN(CCM_CODE) + LENGTH(CCM_CODE) <= _ccm_ibus_base + 0x8000,
+       "CCM_CODE is not inside the 32K CCM SRAM I-bus window")
+ASSERT(ORIGIN(RAM) + LENGTH(RAM) <= _ccm_code_dbus_start, "RAM region overlaps the CCM code (D-bus alias of CCM_CODE)")
+ASSERT(_ccm_code_dbus_end <= ORIGIN(CCM), "CCM code overlaps the CCM data region (vector table, stack, fastram)")
+ASSERT(_edma_ram_rw <= _ccm_code_dbus_start && _edma_ram_w <= _ccm_code_dbus_start && _edma_ram_r <= _ccm_code_dbus_start &&
+       _ebss <= _ccm_code_dbus_start && _edata <= _ccm_code_dbus_start, "RAM data (.data/.bss/DMA_RAM) reaches into the CCM code")
+ASSERT(_eccm_code <= ORIGIN(CCM_CODE) + LENGTH(CCM_CODE), "the CCM code does not fit into CCM_CODE")
+ASSERT(_heap_stack_begin >= isr_vector_table_end && _heap_stack_begin >= _efastram_bss,
+       "the stack overlaps the vector table or the fastram in the CCM SRAM")
