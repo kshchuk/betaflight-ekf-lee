@@ -151,6 +151,7 @@ typedef struct {
     int liftoffs, touchdowns;
     float liftoffT, touchdownT, trueLiftT;
     float zPeakTakeoff, vzPeakTakeoff;
+    float hoverLift;        // the hover thrust estimate just after the lift-off
     bool disarmed;
     float disarmT;
     float zAtEnd;
@@ -307,6 +308,7 @@ static simResult_t runSim(const simCfg_t *s)
                 r.zCut = z;
             }
             if (c.liftoffs != lo) {
+                r.hoverLift = c.hover.thr;
                 r.liftoffT = t;
             }
             if (c.touchdowns != td) {
@@ -370,6 +372,7 @@ static void testHold(float thrExpo)
     CHECK(r.liftoffT >= r.trueLiftT && r.liftoffT < r.trueLiftT + 0.6f, "lift-off detected %.0f ms after the real one",
           1000.0f * (r.liftoffT - r.trueLiftT));
     CHECK(r.zPeakTakeoff < 0.33f + 0.08f, "take-off overshoot: peak %.3f m", r.zPeakTakeoff);
+    CHECK(r.hoverLift == 0.40f, "a hover guess under the true hover is left alone at the lift-off (%.3f)", r.hoverLift);
     CHECK(r.touchdowns == 0, "no touchdown in the hold (%d)", r.touchdowns);
     CHECK(fabsf(r.zMean - 0.33f) < 0.01f, "hold 0.33 m: mean %.4f", r.zMean);
     CHECK(r.zSd <= 0.02f, "z sd %.4f <= 0.02", r.zSd);
@@ -521,8 +524,10 @@ static void testTakeoffHoverGuessHigh(void)
         s.holdTo = 20.0f;
         const simResult_t r = runSim(&s);
         printf("hover guess 0.40 for a true %.2f: lift-off seen %.0f ms late, take-off peak vz %.2f m/s, peak z %.3f, "
-               "hold z %.3f, hover %.3f\n", hoverTrue[i], 1000.0f * (r.liftoffT - r.trueLiftT), r.vzPeakTakeoff,
-               r.zPeakTakeoff, r.zMean, r.hover);
+               "hold z %.3f, hover %.3f at the lift-off, %.3f\n", hoverTrue[i], 1000.0f * (r.liftoffT - r.trueLiftT),
+               r.vzPeakTakeoff, r.zPeakTakeoff, r.zMean, r.hoverLift, r.hover);
+        CHECK(fabsf(r.hoverLift / hoverTrue[i] - 1.0f) < 0.08f, "hover %.2f: the guess is cut to the thrust that lifted it (%.3f)",
+              hoverTrue[i], r.hoverLift);
         CHECK(r.liftoffs == 1 && !r.disarmed, "hover %.2f: one lift-off (%d)", hoverTrue[i], r.liftoffs);
         CHECK(r.vzPeakTakeoff < 0.6f, "hover %.2f: the take-off stays slow enough for the camera (peak %.2f m/s)",
               hoverTrue[i], r.vzPeakTakeoff);

@@ -795,6 +795,9 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         } else {
             c->vzFree = c->zFree = 0.0f;
         }
+        if (c->vzFree <= 0.0f) {
+            c->thrLiftoff = c->thrLag * maxf(in->cosTilt, 0.7f);    // the floor still carried it at this thrust
+        }
         const float cap = p->thrMax < 1.5f * c->hover.thr ? p->thrMax : 1.5f * c->hover.thr;
         const float ramp = c->thrOut < p->takeoffSlowFrac * c->hover.thr ? p->takeoffRamp : p->takeoffRampSlow;
         c->thrOut = clampf(c->thrOut + ramp * c->hover.thr * dt, 0.0f, cap);
@@ -809,6 +812,10 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
                 const float dx[3] = { c->zFree, c->vzFree, 0.0f };
                 estCorrect(e, dx, e->head);
             }
+            // it left the floor at about thrLiftoff: a hover guess above that (a fresh boot's) is too high, and the
+            // position loop's thrust is scaled by it (HIL 20261210 tk3: +23 % at the hand-over, up to 0.46 m at
+            // 0.7 m/s, then down onto the floor)
+            c->hover.thr = clampf(c->thrLiftoff, p->hoverMin, c->hover.thr);
             const float vzSp = vzForZ(c, c->cmdZRef, c->cmdVzFf);
             bumpless(c, c->thrOut, in->cosTilt, vzSp);
             // the bias learnt on the floor was at idle and the accelerometer offset model is only so good at
@@ -819,7 +826,6 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             c->takeoffWindow = true;
             c->takeoffAbort = false;
             c->takeoffSettled = 0.0f;
-            c->thrLiftoff = c->thrOut * maxf(in->cosTilt, 0.7f);
             setState(c, ALT_STATE_FLY);
         } else {
             c->flags |= ALT_FLAG_LANDED;

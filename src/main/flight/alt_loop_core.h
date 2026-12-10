@@ -240,7 +240,7 @@ typedef struct altLoopCore_s {
     float accFloorLpf;      // m/s^2: 50 ms mean corrected vertical acceleration (the floor's push)
     float blindTime;        // s of landing without vision
     float takeoffSettled;   // s since the take-off reached the commanded height
-    float thrLiftoff;       // thrust at the lift-off: it lifted, so the hover thrust is not above it
+    float thrLiftoff;       // the thrust the floor last carried it at in the take-off: the hover thrust is not above it
     bool takeoffWindow;     // lift-off .. commanded height + takeoffSettle
     bool takeoffAbort;      // the fixes went in the take-off window: landing, latched
     float rpmHover;         // learnt in flight, 0 = unknown
