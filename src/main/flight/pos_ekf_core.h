@@ -388,7 +388,9 @@ typedef struct posEkf_s {
     uint8_t dragAxis;
     float dragFm[3], dragScale;
     bool gndPend, gndStill, gndDisarmed, gndKeepBias;
+    bool gndIdle;               // the window's throttle could not lift it
     uint8_t gndNext;
+    uint8_t velResets;          // velocities the floor forbade, restarted (wraps)
     float gndFm[3], gndWm[3];
 
     uint32_t lastUs;

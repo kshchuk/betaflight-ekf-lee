@@ -71,6 +71,13 @@ extern uint32_t posEkfTestCycles(void);
 #define PI_F                    3.14159265358979f
 #define HIST_MASK               (POS_EKF_HIST_LEN - 1)
 #define REJECT_RUN_RESET        8           // consecutive refused fixes that make the next one reset / re-anchor
+// on the floor a velocity the floor forbids (sinking; with the motors under ZUPT_IDLE_THR any) is zero whatever the
+// gate says, and beyond ZUPT_RESET_V it is not an innovation to weigh: the estimate is broken and that axis restarts
+// (20261211_083544: carried by hand after a battery swap v_z passed zuptGate, was refused from then on, ran to
+// -28 m/s and took z to -32 m with every fix refused; the take-off went up on it)
+#define ZUPT_IDLE_THR           0.10f       // throttle: nothing leaves the floor below it
+#define ZUPT_RESET_V            0.5f        // m/s
+#define ZUPT_RESET_SIGMA        0.1f        // m/s: the restarted velocity's
 #define YAW_REJECT_RESET        8
 #define FUTURE_FIX_US           20000       // a fix captured later than this after "now" is refused
 #define LEVEL_RATE_MAX          0.2f        // rad/s, still enough for the ground alignment
@@ -1266,11 +1273,21 @@ static EKF_COLD void groundItem(posEkf_t *e)
     float y, R, gate2 = 0.0f;
     uint16_t freeze = 0;
     if (idx < 3) {
+        const float v = e->vel[idx];
+        const bool held = e->gndIdle || (idx == 2 && v < 0.0f);     // the floor forbids it
+        if (held && fabsf(v) > ZUPT_RESET_V) {
+            e->vel[idx] = 0.0f;
+            zeroCross(e->P, IV + idx);
+            e->P[IV + idx][IV + idx] = sq(ZUPT_RESET_SIGMA);
+            e->pGen++;
+            e->velResets++;
+            return;
+        }
         hAdd(&H, IV + idx, 1.0f);
-        y = -e->vel[idx];
+        y = -v;
         R = sq(prm->zuptSigma);
         freeze = e->gndKeepBias ? KEEP_BIAS_FREEZE : 0;
-        if (idx == 2) {
+        if (idx == 2 && !held) {
             gate2 = sq(prm->zuptGate);      // (0 = no gate)
         }
     } else if (idx < 6) {
@@ -1367,6 +1384,7 @@ static __attribute__((noinline)) EKF_FAST_CODE void windowAccum(posEkf_t *e, con
         memcpy(e->gndFm, fm, sizeof(fm));
         memcpy(e->gndWm, wm, sizeof(wm));
         e->gndDisarmed = e->accThrMax <= 0.001f;
+        e->gndIdle = e->accThrMax < ZUPT_IDLE_THR;
         e->gndStill = e->gndDisarmed && wn2 < sq(LEVEL_RATE_MAX) && fabsf(fn - GRAV) < LEVEL_ACC_TOL;
         e->gndKeepBias = in->zuptKeepBias;
         e->gndPend = true;

@@ -1905,6 +1905,81 @@ static void testZuptKeepBias(void)
     CHECK(vOn < 0.6 && vOn > 0.0, "zuptKeepBias: v_z %g (still pulled towards zero)", vOn);
 }
 
+/* ---------------------------------------------------------------- the floor forbids (20261211_083544, after the battery swap) */
+
+// Carried by hand with the motors off the climb rate passed the vertical zero-velocity update's gate, was refused from then
+// on, ran to -28 m/s and took the height to -32 m; every fix was refused or reset the height onto a state falling at
+// 28 m/s, and the take-off went up on it. On the floor, disarmed, with a 0.3 m/s^2 accelerometer error and no fixes for
+// 10 s: shaken by hand for 1 s (+-4 m/s^2 at 3 Hz) and put down; then thrown far off (z -30 m, v_z -28 m/s, v_x 3 m/s);
+// then the fixes come. And armed at lifting thrust: a sinking estimate is the floor's to zero, a climbing one is gated
+static void testFloorForbids(void)
+{
+    posEkfParams_t prm;
+    posEkfParamsDefaults(&prm);
+    hov_t h;
+    hovInit(&h, &prm);
+    h.e.tiltInit = true;
+    h.e.pos[2] = 0.0f;
+    h.in.onGround = true;
+    h.in.throttle = 0.0f;
+    rng_t r = rngSeed(7);
+    double vMax = 0.0;
+    for (int k = 0; k < 2500; k++) {
+        const double t = k * 0.004;
+        const double shake = t > 1.0 && t < 2.0 ? 4.0 * sin(2.0 * M_PI * 3.0 * t) : 0.0;
+        h.in.dVel[2] = (float)((G0 + 0.3 + shake + 0.3 * nrand(&r)) * 0.004);
+        hovSteps(&h, 1);
+        if (t > 3.0) {
+            vMax = fmax(vMax, fabs(h.e.vel[2]));
+        }
+    }
+    printf("on the floor, disarmed, shaken for 1 s, 0.3 m/s^2 accelerometer error, no fixes for 10 s: |v_z| after it at most "
+           "%.3f m/s, z %.3f m, %u velocity restarts\n", vMax, h.e.pos[2], h.e.velResets);
+    CHECK(vMax < 0.05 && fabsf(h.e.pos[2]) < 0.5f, "the floor holds the climb rate without fixes: |v_z| %.3f, z %.3f", vMax,
+          h.e.pos[2]);
+
+    h.e.pos[2] = -30.0f;
+    h.e.vel[2] = -28.0f;
+    h.e.vel[0] = 3.0f;
+    const uint8_t resets0 = h.e.velResets;
+    h.in.dVel[2] = (float)(G0 * 0.004);
+    hovSteps(&h, 50);
+    printf("thrown to z -30 m, v_z -28 m/s, v_x 3 m/s: v (%.3f %.3f %.3f) after 0.2 s, %u restarts, ba (%.3f %.3f %.3f)\n", h.e.vel[0],
+           h.e.vel[1], h.e.vel[2], (uint8_t)(h.e.velResets - resets0), h.e.ba[0], h.e.ba[1], h.e.ba[2]);
+    CHECK(fabsf(h.e.vel[2]) < 0.05f && fabsf(h.e.vel[0]) < 0.05f && (uint8_t)(h.e.velResets - resets0) == 2,
+          "a velocity the floor forbids restarts at zero (v_x %.3f v_z %.3f)", h.e.vel[0], h.e.vel[2]);
+    CHECK(fabsf(h.e.ba[2]) < 0.45f && fabsf(h.e.ba[0]) < 0.1f, "... without going into the biases (%.3f %.3f)", h.e.ba[0], h.e.ba[2]);
+    int nFix = 0;
+    for (; nFix < 30 && !(fabsf(h.e.pos[2] - 0.02f) < 0.03f && h.e.z.rejectRun == 0); nFix++) {
+        hovSteps(&h, 8);
+        const float p[3] = { 0.0f, 0.0f, 0.02f };
+        fixSync(&h.e, &h.in, &h.us, p, POS_EKF_FIX_XY | POS_EKF_FIX_Z, false, 0, 80000, 0.0f);
+    }
+    hovSteps(&h, 250);
+    printf("   then fixes at z 0.02 m: the height is theirs after %d of them, z %.3f v_z %.3f a second later\n", nFix, h.e.pos[2],
+           h.e.vel[2]);
+    CHECK(nFix <= 12 && fabsf(h.e.pos[2] - 0.02f) < 0.03f && fabsf(h.e.vel[2]) < 0.05f,
+          "the height comes back from the fixes (%d fixes, z %.3f)", nFix, h.e.pos[2]);
+
+    // armed, spooling up (throttle 0.35): the estimate sinking past the gate is zeroed, climbing past it is left (a lift-off)
+    for (int up = 0; up < 2; up++) {
+        hovInit(&h, &prm);
+        h.e.tiltInit = true;
+        h.e.pos[2] = 0.0f;
+        h.in.onGround = true;
+        h.in.throttle = 0.35f;
+        hovSteps(&h, 250);
+        h.e.vel[2] = up ? 0.4f : -0.4f;
+        hovSteps(&h, 25);
+        printf("   armed at 0.35 throttle on the floor, v_z set to %+.1f m/s: %.3f after 0.1 s\n", up ? 0.4 : -0.4, h.e.vel[2]);
+        if (up) {
+            CHECK(h.e.vel[2] > 0.3f, "a climb past the gate is not the floor's to zero (%.3f)", h.e.vel[2]);
+        } else {
+            CHECK(fabsf(h.e.vel[2]) < 0.05f, "the floor: it cannot sink (%.3f)", h.e.vel[2]);
+        }
+    }
+}
+
 /* ---------------------------------------------------------------- a lift-off under the ground updates (HIL 20261203 take-off) */
 
 // armed on the floor (onGround), the quad rises at a_z = aUp from t = 1 s: the climb rate after 0.5 s (the truth: 0.5 aUp)
@@ -2380,6 +2455,7 @@ int main(void)
     testGround();
     testDragGlitch();
     testZuptKeepBias();
+    testFloorForbids();
     testLiftoff();
     testTiltAnchor();
     testLockout();
