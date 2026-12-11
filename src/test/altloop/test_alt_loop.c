@@ -145,6 +145,9 @@ typedef struct {
     float skidRise;         // m: on the floor near lifting thrust the camera sees it this much higher (light on its skids)
     float hoverStart;       // the hover estimate left by an earlier attempt (0 = the boot's)
     float estBadFrom, estBadTo, estBadZ, estBadVz;  // s: the estimate is held at this height and climb rate (0 = never)
+    float visStuckFor;      // s from the true lift-off: the camera still shows the floor (the VO lags the climb)
+    int visRefuse;          // fixes the Mac's gate refuses after that
+    float visLossAfter;     // s from the true lift-off: vision stops for good (0 = never)
 } simCfg_t;
 
 typedef struct {
@@ -199,6 +202,7 @@ static simResult_t runSim(const simCfg_t *s)
     int readyN = 0;
     double nextVis = 0.5, nextFrame = 0.5;
     float lossZT = 0.0f;
+    int refused = 0;
     float accSum = 0;
     int accN = 0;
     double sumZ = 0, sumZ2 = 0, sumE2 = 0;
@@ -263,9 +267,19 @@ static simResult_t runSim(const simCfg_t *s)
             nextVis += 1.0 / s->visRate;
         }
         const float zSkid = z <= 0.0f && motor > 0.7f * s->hoverTrue ? s->skidRise : 0.0f;
+        const float sinceLift = r.trueLiftT > 0.0f ? t - r.trueLiftT : -1.0f;
+        const bool stuck = s->visStuckFor > 0.0f && sinceLift >= 0.0f && sinceLift < s->visStuckFor;
+        if (s->visStuckFor > 0.0f && sinceLift >= s->visStuckFor && refused < s->visRefuse && t >= nextVis) {
+            refused++;
+            nextVis += 1.0 / s->visRate;
+        }
+        if (s->visLossAfter > 0.0f && sinceLift >= s->visLossAfter && t >= nextVis) {
+            nextVis += 1.0 / s->visRate;
+        }
         if (!gap && !lossZ && t >= nextVis && (s->visLossAt <= 0 || t < s->visLossAt) && visN < MAXQ) {
             const float lat = s->visLatMin + (float)urand() * (s->visLatMax - s->visLatMin);
-            visQ[visN++] = (fix_t){ t + lat, z + zSkid + s->visSigma * grand(), nowUs + (uint32_t)(2000 * grand()) };
+            visQ[visN++] = (fix_t){ t + lat, (stuck ? 0.0f : z) + zSkid + s->visSigma * grand(),
+                                    nowUs + (uint32_t)(2000 * grand()) };
             nextVis += 1.0 / s->visRate;
         }
         // fixes become available to the Mac
@@ -348,9 +362,9 @@ static simResult_t runSim(const simCfg_t *s)
                 }
             }
             if (getenv("ALT_TRACE") && k % 100 == 1 && t > atof(getenv("ALT_TRACE")) && t < atof(getenv("ALT_TRACE")) + 4.5f) {
-                printf("t %.2f z %.3f vz %.3f | est z %.3f vz %.3f b %.2f | st %d fl 0x%02x fs %d g %d dv %.2f vi %.2f thr %.3f hov %.3f integ %.2f ct %.2f\n",
+                printf("t %.2f z %.3f vz %.3f | est z %.3f vz %.3f b %.2f | st %d fl 0x%02x fs %d g %d dv %.2f vi %.2f thr %.3f hov %.3f integ %.2f ct %.2f | zF %.3f vzF %.2f lift %.3f u %d fa %d\n",
                        t, z, vz, c.est.x[0], c.est.x[1], c.est.x[2], c.state, c.flags, c.failsafe, c.guard, c.dvLeak, c.vzImu, c.thrOut,
-                       c.hover.thr, c.integ, c.contactTime);
+                       c.hover.thr, c.integ, c.contactTime, c.zFree, c.vzFree, c.thrLiftoff, c.takeoffUnsure, c.fixAbove);
             }
             if (c.disarmRequest && armed) {
                 armed = false;
@@ -920,20 +934,60 @@ static void testTakeoffWeakBattery(void)
     s.hoverTrue = 0.75f;
     s.accK = 0.0f;
     s.skidRise = 0.014f;
-    s.duration = 12.0f;
-    s.holdFrom = 11.0f;
-    s.holdTo = 12.0f;
+    s.duration = 24.0f;
+    s.holdFrom = 23.0f;
+    s.holdTo = 24.0f;
     const simResult_t n = runSim(&s);
     printf("cannot lift (needs 0.75): peak thrust %.3f, lift-offs %d, disarmed %d at %.2f s (take-off from %.2f s), failsafe 0x%02x\n",
            n.thrPeak, n.liftoffs, n.disarmed, n.disarmT, n.takeoffT, n.fsSeen);
     CHECK(n.liftoffs == 0 && n.thrPeak >= 0.55f && n.thrPeak <= 0.60f + 1e-4f, "no lift-off, the ramp held its ceiling (%.3f)",
           n.thrPeak);
-    CHECK(n.disarmed && (n.fsSeen & ALT_FS_GUARD) && n.disarmT - n.takeoffT < 8.0f && n.zAtEnd == 0.0f,
+    CHECK(n.disarmed && (n.fsSeen & ALT_FS_GUARD) && n.disarmT - n.takeoffT < 20.0f && n.zAtEnd == 0.0f,
           "the take-off gives up: motors stopped and disarmed %.1f s into it", n.disarmT - n.takeoffT);
 }
 
 // 20261211_083544 after the battery swap: the take-off was accepted on an estimate at -32 m sinking at 28 m/s, every fix
 // refused. No take-off unless the estimate is at rest on the floor the fixes show
+// The camera late at the take-off (HIL 20261211 fix2a turn1: the VO showed the floor for 0.5 s into the climb, the Mac's
+// gate then refused four fixes, and the fixes stopped): the lift-off was taken back at 0.5 m, the ramp and a hover guess
+// learnt in the climb took it to the ceiling. A lift-off the camera has not confirmed, taken back or not, must not climb
+// away: under 0.4 m with the camera 0.5 s late, bounded with it 1 s late. (A camera that shows the floor for longer than
+// that in a climb is a weak battery's picture, where the ramp has to go on: the accelerometer alone slows that, no more)
+static void testTakeoffCameraLate(void)
+{
+    const struct { float hoverTrue, stuck, lossAfter; int refuse; float peakMax; } v[] = {
+        { 0.333f, 0.5f, 0.0f, 4, 0.4f }, { 0.333f, 0.5f, 0.9f, 4, 0.4f }, { 0.42f, 0.5f, 0.9f, 4, 0.4f },
+        { 0.30f, 0.5f, 0.9f, 4, 0.4f }, { 0.333f, 1.0f, 0.0f, 4, 0.6f }, { 0.333f, 1.0f, 1.4f, 4, 0.6f },
+        { 0.42f, 1.0f, 1.4f, 4, 0.6f }, { 0.30f, 1.0f, 1.4f, 4, 0.6f },
+    };
+    for (unsigned n = 0; n < 6 * sizeof(v) / sizeof(v[0]); n++) {       // (each six times: the noise decides a lot here)
+        const unsigned i = n % (sizeof(v) / sizeof(v[0]));
+        simCfg_t s = baseCfg();
+        s.hoverTrue = v[i].hoverTrue;
+        s.zRef = 0.20f;
+        s.visStuckFor = v[i].stuck;
+        s.visRefuse = v[i].refuse;
+        s.visLossAfter = v[i].lossAfter;
+        s.duration = 16.0f;
+        s.holdFrom = 10.0f;
+        s.holdTo = 16.0f;
+        const simResult_t r = runSim(&s);
+        printf("camera late (hover %.3f, on the floor for %.1f s of the climb, %d fixes refused, %s): peak z %.3f at up to "
+               "%.2f m/s, %d taken back, lift-offs %d, hover %.3f, failsafe 0x%02x, disarmed %d, z at the end %.3f\n",
+               v[i].hoverTrue, v[i].stuck, v[i].refuse, v[i].lossAfter > 0.0f ? "then no fixes" : "then good fixes",
+               r.zPeakTakeoff, r.vzPeakTakeoff, r.falseLiftoffs, r.liftoffs, r.hover, r.fsSeen, r.disarmed, r.zAtEnd);
+        CHECK(r.zPeakTakeoff < v[i].peakMax, "camera late %u: no climb-away (peak %.3f m)", i, r.zPeakTakeoff);
+        const bool down = r.disarmed && r.zAtEnd < 0.01f && r.zCut < 0.05f;
+        if (v[i].lossAfter > 0.0f) {
+            CHECK(down, "camera late %u: down, motors stopped at z %.3f", i, r.zCut);
+        } else {
+            // (fixes that jump from the floor to 0.3 m may be refused: then it lands)
+            CHECK(down || (!r.disarmed && fabsf(r.zMean - 0.20f) < 0.03f), "camera late %u: holds 0.20 m (%.3f) or lands", i,
+                  r.zMean);
+        }
+    }
+}
+
 static void testTakeoffNeedsEstimate(void)
 {
     struct { float z, vz; const char *what; } v[] = {
@@ -956,10 +1010,11 @@ static void testTakeoffNeedsEstimate(void)
               v[i].what);
     }
     // (the filter of these tests takes the height back from the fixes and its climb rate from the floor: then it goes)
+    // (its bias is off by then too: the accelerometer calls a lift-off on the floor, which is taken back after 2 s)
     simCfg_t s = baseCfg();
-    s.duration = 14.0f;
-    s.holdFrom = 10.0f;
-    s.holdTo = 14.0f;
+    s.duration = 18.0f;
+    s.holdFrom = 13.0f;
+    s.holdTo = 18.0f;
     s.estBadFrom = 0.3f;
     s.estBadTo = 2.0f;
     s.estBadZ = -3.0f;
@@ -990,6 +1045,7 @@ int main(int argc, char **argv)
     testTakeoffHoverGuessHigh();
     testTakeoffFixLoss();
     testTakeoffWeakBattery();
+    testTakeoffCameraLate();
     testTakeoffNeedsEstimate();
     testBlindBias();
     testRealFlights();

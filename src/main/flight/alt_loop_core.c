@@ -52,6 +52,23 @@
 #define LIFTOFF_FIXES           3           // ... in a row
 #define GROUND_FIXES            3           // fixes in a row the estimate agrees with, engaged on the floor, to take off
 #define LIFTOFF_CONFIRM_S       1.0f        // s the accelerometer's lift-off waits for the camera's (fixes up to 0.25 s old)
+// A lift-off the camera has not confirmed is flown near the thrust the floor last carried it at, whatever the estimate
+// asks for: the camera may be late, and the estimate is then held on the floor through a climb (HIL 20261211 fix2a
+// turn1: the VO 0.5 s behind, the lift-off taken back at 0.5 m, a hover guess learnt in the climb, the ceiling at
+// 1.2 m/s). The accelerometer alone showing a climb: under that thrust, and the camera is given longer
+#define UNSURE_THR_UP           1.12f       // of the lift-off thrust
+#define UNSURE_THR_DOWN         0.97f       // ... once the accelerometer shows it up
+#define UNSURE_THR_VZ           0.80f       // ... less per m/s of the accelerometer's own climb rate
+#define UNSURE_THR_MIN          0.82f
+#define UNSURE_DZ               0.15f       // m: by the accelerometer alone since the lift-off
+#define LIFTOFF_CONFIRM_MAX_S   2.0f        // s for the camera once the accelerometer shows it LIFTOFF_CONFIRM_DZ up
+#define LIFTOFF_CONFIRM_DZ      0.05f       // m
+#define TAKEBACK_VZ             0.10f       // m/s: no lift-off is taken back while the estimate climbs
+// taken back, the ramp goes on by the camera alone, and only while the accelerometer shows no upward acceleration
+// that came with the thrust (band-pass: its offset moves with the thrust too, slowly)
+#define CAM_RAMP_TAU            0.5f        // s: leak of the accelerometer's climb rate
+#define CAM_RAMP_REF_TAU        1.0f        // s: what it takes for its offset
+#define CAM_RAMP_VZ             0.10f       // m/s: the ramp waits above it
 #define TAKEOFF_NOLIFT_S        0.5f        // s at the take-off's thrust ceiling without a lift-off: stop
 #define HOVER_CUT_FRAC          0.75f       // the lift-off never cuts the hover guess below this fraction of hoverInit
 #define LIFTOFF_THR_BACK        0.15f       // ... nor further below the thrust at the confirmation than this (of hoverInit)
@@ -852,20 +869,30 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         // attempt and is not asked again
         const float cosT = maxf(in->cosTilt, 0.7f);
         const bool accAsked = c->zFree >= 0.0f;
+        bool rising = false;
         if (accAsked && c->thrOut * cosT >= p->liftoffThrFrac * c->hover.thr) {
             c->vzFree = maxf(c->vzFree + c->accCorr * dt, 0.0f);     // the floor: it cannot sink
             c->zFree = c->vzFree > 0.0f ? c->zFree + c->vzFree * dt : 0.0f;      // (the height of the present climb)
+            rising = c->vzFree > 0.0f;
         } else if (accAsked) {
             c->vzFree = c->zFree = 0.0f;
+        } else {
+            // (without the estimate's bias: the fixes of a late camera move it)
+            const float acc = c->accCorr + e->x[2];
+            c->vzFree += (acc - c->accRef - c->vzFree / CAM_RAMP_TAU) * dt;
+            c->accRef += (acc - c->accRef) * dt / (CAM_RAMP_REF_TAU + dt);
+            rising = c->vzFree > CAM_RAMP_VZ;
         }
-        if (c->vzFree <= 0.0f) {
+        if (!rising) {
             c->thrLiftoff = c->thrLag * cosT;    // the floor still carried it at this thrust
         }
-        const float cap = p->thrMax < 1.5f * c->hover.thr ? p->thrMax : 1.5f * c->hover.thr;
-        if (!fixGap) {
+        // (taken back, the hover guess stays what the lift-off left: the ramp and its ceiling go by the configured one)
+        const float hoverRef = accAsked ? c->hover.thr : maxf(c->hover.thr, p->hoverInit);
+        const float cap = p->thrMax < 1.5f * hoverRef ? p->thrMax : 1.5f * hoverRef;
+        if (!fixGap && (accAsked || !rising)) {
             // (after a lift-off taken back the camera may only be late, 20261211 HIL turn1: slowly from its thrust)
             const float ramp = accAsked && c->thrOut < p->takeoffSlowFrac * c->hover.thr ? p->takeoffRamp : p->takeoffRampSlow;
-            c->thrOut = clampf(c->thrOut + ramp * c->hover.thr * dt, 0.0f, cap);
+            c->thrOut = clampf(c->thrOut + ramp * hoverRef * dt, 0.0f, cap);
         }
         const bool rpmOk = c->rpmHover <= 0.0f || p->rpmLiftFrac <= 0.0f || in->rpm <= 0.0f ||
                            in->rpm >= p->rpmLiftFrac * c->rpmHover;
@@ -910,8 +937,14 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             c->takeoffAbort = false;
             c->takeoffSettled = 0.0f;
             const uint8_t above = c->fixAbove;
+            const float zAcc = c->zFree, vzAcc = c->vzFree;
             setState(c, ALT_STATE_FLY);
             c->fixAbove = above;
+            if (!seen) {
+                c->zFree = zAcc;        // the accelerometer's own climb goes on until the camera confirms,
+                c->vzFree = vzAcc;
+                c->accRef = e->x[2];    // on the bias of now: the fixes of a late camera move the estimate's
+            }
             c->takeoffUnsure = !seen;      // the accelerometer's call: provisional until the camera confirms it
         } else {
             c->flags |= ALT_FLAG_LANDED;
@@ -920,21 +953,36 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
     }
 
     case ALT_STATE_FLY: {
+        bool unsureUp = false;
         if (c->takeoffUnsure && !c->failsafe) {
             // the accelerometer called the lift-off: the camera confirms it, or, with its fixes there and none of
             // them above the floor for LIFTOFF_CONFIRM_S, it is still down (20261211_083544: 1.5 s and 3 s of "flight"
             // on the floor, the hover thrust learnt there). Back onto the ramp, by the camera alone from here
+            c->vzFree += (c->accCorr + e->x[2] - c->accRef) * dt;
+            c->zFree += c->vzFree * dt;
+            if (c->zFree <= 0.0f) {
+                c->zFree = 0.0f;                    // the floor
+                c->vzFree = maxf(c->vzFree, 0.0f);
+            }
+            unsureUp = c->zFree > UNSURE_DZ;
             if (c->fixAbove >= 2) {
+                // a late camera's fixes held the estimate on the floor through the climb, and the bias took the
+                // rest: the climb rate and the bias are the accelerometer's of since the lift-off, the fixes say
+                // how high
+                const float dx[3] = { 0.0f, c->vzFree - e->x[1], c->accRef - e->x[2] };
+                estCorrect(e, dx, e->head);
                 c->takeoffUnsure = false;
-            } else if (c->stateTime > LIFTOFF_CONFIRM_S && !fixGap) {
+            } else if (c->stateTime > (c->zFree > LIFTOFF_CONFIRM_DZ ? LIFTOFF_CONFIRM_MAX_S : LIFTOFF_CONFIRM_S) && !fixGap &&
+                       e->x[1] < TAKEBACK_VZ) {
                 c->liftoffs--;
                 c->takeoffWindow = false;
                 c->integ = 0.0f;
-                hoverGuessAgain(c);
+                const float thr = c->thrOut;
                 setState(c, ALT_STATE_TAKEOFF);
                 c->zFree = -1.0f;
+                c->accRef = c->accFloorLpf + e->x[2];
                 // never below the thrust it had: a camera that is only late must not drop a craft that flies
-                c->thrOut = maxf(c->thrOut, maxf(c->thrLiftoff / maxf(in->cosTilt, 0.7f), p->takeoffStart * c->hover.thr));
+                c->thrOut = maxf(thr, maxf(c->thrLiftoff / maxf(in->cosTilt, 0.7f), p->takeoffStart * c->hover.thr));
                 c->flags |= ALT_FLAG_LANDED;
                 break;
             }
@@ -956,6 +1004,17 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             bumpless(c, c->thrOut, in->cosTilt, vzSp);
         } else {
             c->thrOut = controlVz(c, vzSp, in->cosTilt, dt);
+        }
+        if (c->takeoffUnsure) {
+            // up to a height by the accelerometer alone, and no faster than it can be stopped there
+            const float frac = clampf((unsureUp ? UNSURE_THR_DOWN : UNSURE_THR_UP) - UNSURE_THR_VZ * c->vzFree,
+                                      UNSURE_THR_MIN, UNSURE_THR_UP);
+            const float top = frac * c->thrLiftoff / maxf(in->cosTilt, 0.7f);
+            if (c->thrOut > top) {
+                c->thrOut = top;
+                c->flags |= ALT_FLAG_SATURATED;
+                bumpless(c, c->thrOut, in->cosTilt, vzSp);
+            }
         }
         if (vzSp >= -0.05f) {
             c->contactTime = c->impactTime = 0.0f;
