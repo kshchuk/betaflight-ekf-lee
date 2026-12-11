@@ -51,7 +51,7 @@
 #define LIFTOFF_FIX_DZ          0.035f      // m
 #define LIFTOFF_FIXES           3           // ... in a row
 #define GROUND_FIXES            3           // fixes in a row the estimate agrees with, engaged on the floor, to take off
-#define LIFTOFF_CONFIRM_S       0.8f        // s the accelerometer's lift-off waits for the camera's (fixes up to 0.25 s old)
+#define LIFTOFF_CONFIRM_S       1.0f        // s the accelerometer's lift-off waits for the camera's (fixes up to 0.25 s old)
 #define TAKEOFF_NOLIFT_S        0.5f        // s at the take-off's thrust ceiling without a lift-off: stop
 #define HOVER_CUT_FRAC          0.75f       // the lift-off never cuts the hover guess below this fraction of hoverInit
 #define LIFTOFF_THR_BACK        0.15f       // ... nor further below the thrust at the confirmation than this (of hoverInit)
@@ -863,7 +863,8 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         }
         const float cap = p->thrMax < 1.5f * c->hover.thr ? p->thrMax : 1.5f * c->hover.thr;
         if (!fixGap) {
-            const float ramp = c->thrOut < p->takeoffSlowFrac * c->hover.thr ? p->takeoffRamp : p->takeoffRampSlow;
+            // (after a lift-off taken back the camera may only be late, 20261211 HIL turn1: slowly from its thrust)
+            const float ramp = accAsked && c->thrOut < p->takeoffSlowFrac * c->hover.thr ? p->takeoffRamp : p->takeoffRampSlow;
             c->thrOut = clampf(c->thrOut + ramp * c->hover.thr * dt, 0.0f, cap);
         }
         const bool rpmOk = c->rpmHover <= 0.0f || p->rpmLiftFrac <= 0.0f || in->rpm <= 0.0f ||
@@ -932,7 +933,8 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
                 hoverGuessAgain(c);
                 setState(c, ALT_STATE_TAKEOFF);
                 c->zFree = -1.0f;
-                c->thrOut = maxf(c->thrLiftoff / maxf(in->cosTilt, 0.7f), p->takeoffStart * c->hover.thr);
+                // never below the thrust it had: a camera that is only late must not drop a craft that flies
+                c->thrOut = maxf(c->thrOut, maxf(c->thrLiftoff / maxf(in->cosTilt, 0.7f), p->takeoffStart * c->hover.thr));
                 c->flags |= ALT_FLAG_LANDED;
                 break;
             }
