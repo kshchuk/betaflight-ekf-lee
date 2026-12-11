@@ -124,6 +124,10 @@ DEVICE_FLAGS    = -DUSE_HAL_DRIVER -DUSE_FULL_LL_DRIVER -DUSE_DMA_RAM -DMAX_MPU_
 ifeq ($(TARGET_MCU),STM32G474xx)
 DEVICE_FLAGS   += -DSTM32G474xx
 LD_SCRIPT       = $(LINKER_DIR)/stm32_flash_g474.ld
+# The flight image (no HIL-SIH) needs more RAM than the HIL layout leaves: it spills 6.5K into the CCM SRAM.
+ifeq ($(filter USE_HIL_SIH,$(OPTIONS))$(findstring -DUSE_HIL_SIH,$(EXTRA_FLAGS)),)
+LD_SCRIPT       = $(LINKER_DIR)/stm32_flash_g474_flight.ld
+endif
 STARTUP_SRC     = startup_stm32g474xx.s
 MCU_FLASH_SIZE  = 512
 # Override the OPTIMISE_SPEED compiler setting to save flash space on these 512KB targets.
