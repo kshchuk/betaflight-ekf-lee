@@ -243,6 +243,9 @@ typedef struct altLoopCore_s {
     float thrLiftoff;       // the thrust the floor last carried it at in the take-off: the hover thrust is not above it
     bool takeoffWindow;     // lift-off .. commanded height + takeoffSettle
     bool takeoffAbort;      // the fixes went in the take-off window: landing, latched
+    bool takeoffUnsure;     // FLY on the accelerometer's lift-off, the camera has not confirmed it yet (flown as any
+                            // FLY: only the hover learning and the guards wait, and it may go back to TAKEOFF)
+    bool takeoffHold;       // the position loop is engaged and its estimate is not one to fly on: no take-off (its owner sets it)
     float rpmHover;         // learnt in flight, 0 = unknown
     float accCorr;          // m/s^2 last bias-corrected vertical acceleration
     uint16_t liftoffs, touchdowns;

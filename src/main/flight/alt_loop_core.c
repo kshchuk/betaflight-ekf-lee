@@ -40,6 +40,21 @@
 #define IMPACT_WINDOW_S         0.25f
 #define IMPACT_STILL_S          0.08f
 #define SUPPORT_TRIP_S          1.0f        // s held up by the floor in flight before the guard trips
+// a take-off needs an estimate the fixes agree with (20261211_083544: taken off blind on z = -32 m, vz = -28 m/s, the
+// fixes refused): the last fix and the floor the fixes showed within EST_VALID_DZ of it, at rest within EST_VALID_VZ
+#define EST_VALID_DZ            0.10f       // m
+#define EST_VALID_VZ            0.30f       // m/s
+#define EST_VALID_Z             30.0f       // m: beyond it the estimate is not one
+#define EST_VALID_VZ_AIR        3.0f        // m/s: engaging in the air
+// the lift-off is the camera's to call: fixes this far above the floor (20261211_083544 on a weak battery: the
+// accelerometer and 0.31-0.38 thrust called it with the skids 14 mm up, and the thrust was cut under what lifts it)
+#define LIFTOFF_FIX_DZ          0.035f      // m
+#define LIFTOFF_FIXES           3           // ... in a row
+#define GROUND_FIXES            3           // fixes in a row the estimate agrees with, engaged on the floor, to take off
+#define LIFTOFF_CONFIRM_S       0.8f        // s the accelerometer's lift-off waits for the camera's (fixes up to 0.25 s old)
+#define TAKEOFF_NOLIFT_S        0.5f        // s at the take-off's thrust ceiling without a lift-off: stop
+#define HOVER_CUT_FRAC          0.75f       // the lift-off never cuts the hover guess below this fraction of hoverInit
+#define LIFTOFF_THR_BACK        0.15f       // ... nor further below the thrust at the confirmation than this (of hoverInit)
 
 static float sq(float x) { return x * x; }
 static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
@@ -465,6 +480,15 @@ void altLoopCoreCommand(altLoopCore_t *c, bool engage, bool land, float zRef, fl
     }
 }
 
+// |x| < lim, false for NaN and infinity whatever the compiler's fast-math assumes (lim > 0)
+static bool within(float x, float lim)
+{
+    uint32_t u, l;
+    memcpy(&u, &x, sizeof(u));
+    memcpy(&l, &lim, sizeof(l));
+    return (u & 0x7fffffffu) < l;
+}
+
 bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, uint32_t nowUs)
 {
     altLoopEst_t *e = &c->est;
@@ -483,8 +507,11 @@ bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, 
     // until lift-off)
     if (c->state == ALT_STATE_GROUND) {
         c->zFloorFix += (z - c->zFloorFix) * 0.2f;
-    }
-    if (c->state == ALT_STATE_TAKEOFF && z - c->zFloorFix > p->liftoffDz) {
+        // (fixAbove on the floor: the fixes in a row, since it is engaged, that the estimate agrees with)
+        c->fixAbove = !within(z - e->x[0], EST_VALID_DZ) ? 0 : (c->fixAbove < UINT8_MAX ? c->fixAbove + 1 : UINT8_MAX);
+    } else if ((c->state == ALT_STATE_TAKEOFF || (c->state == ALT_STATE_FLY && c->takeoffUnsure)) &&
+               z - maxf(c->zFloorFix, c->zGround) > LIFTOFF_FIX_DZ) {
+        // (the floor: the higher of the camera's and the estimate's, which has seen more fixes)
         c->fixAbove++;
     } else {
         c->fixAbove = 0;
@@ -511,6 +538,14 @@ bool altLoopCoreFix(altLoopCore_t *c, float z, uint32_t captureUs, float sigma, 
     return estFix(e, p, z, j, R, captureUs, nowUs);
 }
 
+// the estimate is one the fixes agree with: fused lately, none refused since, the last one near it
+static bool estValid(const altLoopCore_t *c, bool fixOk, float vzMax)
+{
+    const altLoopEst_t *e = &c->est;
+    return fixOk && e->rejectRun == 0 && within(e->x[0], EST_VALID_Z) && within(e->x[1], vzMax) &&
+           within(e->x[2], 2.0f * c->p.biasMax + 1.0f) && within(e->lastInnov, EST_VALID_DZ);
+}
+
 bool altLoopCoreActive(const altLoopCore_t *c)
 {
     return c->state != ALT_STATE_OFF;
@@ -519,6 +554,7 @@ bool altLoopCoreActive(const altLoopCore_t *c)
 static void setState(altLoopCore_t *c, altLoopState_e s)
 {
     c->state = s;
+    c->takeoffUnsure = false;
     c->stateTime = 0.0f;
     c->contactTime = 0.0f;
     c->fixAbove = 0;
@@ -534,7 +570,7 @@ static void disengage(altLoopCore_t *c)
     c->guard = ALT_GUARD_NONE;
     c->engageLatch = true;
     c->integ = 0.0f;
-    c->takeoffWindow = c->takeoffAbort = false;
+    c->takeoffWindow = c->takeoffAbort = c->takeoffUnsure = false;
 }
 
 // touchdown while descending: thrust below hover without descent for landTime, or an impact near the floor followed
@@ -630,7 +666,7 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
     // what the thrust asks of the climb (PUSH: now; the disagreement's vote: its last guardCmdTau)
     const float aCmd = accForThrust(c, c->thrOut, in->cosTilt);
     c->accCmdLpf = air ? c->accCmdLpf + (aCmd - c->accCmdLpf) * dt / (p->guardCmdTau + dt) : 0.0f;
-    if (!air || (c->failsafe & ALT_FS_GUARD) || c->airTime < 0.5f) {
+    if (!air || (c->failsafe & ALT_FS_GUARD) || c->airTime < 0.5f || c->takeoffUnsure) {
         c->pushTime = 0.0f;
         return;
     }
@@ -656,6 +692,16 @@ static void guards(altLoopCore_t *c, const altLoopInput_t *in, float dt)
     }
 }
 
+// every take-off attempt starts from the configured hover guess or a higher one learnt in flight: what a failed
+// attempt made of it is not reused (20261211_083544: the second started at 0.27 and was called off at 0.34)
+static void hoverGuessAgain(altLoopCore_t *c)
+{
+    if (c->hover.thr < c->p.hoverInit) {
+        c->hover.thr = c->p.hoverInit;
+        c->hover.var = sq(0.1f);
+    }
+}
+
 float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
 {
     const altLoopParams_t *p = &c->p;
@@ -676,6 +722,9 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
 
     const bool cmdOk = c->cmdSeen && (int32_t)(in->nowUs - c->cmdRxUs) < (int32_t)(p->cmdTimeout * 1e6f);
     const bool fixOk = e->initialised && (int32_t)(in->nowUs - e->lastFixUs) < (int32_t)(p->fixTimeout * 1e6f);
+    // the take-off's own, shorter, timeout (spooling up and in the take-off window)
+    const bool fixGap = p->takeoffFixTimeout > 0.0f &&
+                        (int32_t)(in->nowUs - e->lastFixUs) > (int32_t)(p->takeoffFixTimeout * 1e6f);
 
     c->flags = 0;
     c->stateTime += dt;
@@ -685,12 +734,15 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
     if (c->state == ALT_STATE_OFF) {
         if (in->armed && in->modeOk && cmdOk && c->cmdEngage && !c->engageLatch && e->initialised) {
             if (in->throttleRx > p->takeoffStart * c->hover.thr && !in->rxFailsafe) {
-                // engaged in the air: carry on from the pilot's thrust
-                c->zRef = e->x[0];
-                const float vzSp = vzForZ(c, c->cmdZRef, c->cmdVzFf);
-                bumpless(c, in->throttleRx, in->cosTilt, vzSp);
-                c->thrOut = in->throttleRx;
-                setState(c, ALT_STATE_FLY);
+                // engaged in the air: carry on from the pilot's thrust (never onto an estimate the fixes do not
+                // back: the engage waits)
+                if (estValid(c, fixOk, EST_VALID_VZ_AIR)) {
+                    c->zRef = e->x[0];
+                    const float vzSp = vzForZ(c, c->cmdZRef, c->cmdVzFf);
+                    bumpless(c, in->throttleRx, in->cosTilt, vzSp);
+                    c->thrOut = in->throttleRx;
+                    setState(c, ALT_STATE_FLY);
+                }
             } else {
                 c->zGround = c->zFloorFix = e->x[0];
                 c->thrOut = 0.0f;
@@ -760,23 +812,31 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
         if (c->failsafe) {
             c->disarmRequest = true;    // a dead link on the floor: nothing to land, stop the motors
         } else if (cmdOk && fixOk && !c->cmdLand && c->cmdZRef > c->zGround + p->takeoffDz &&
-                   (c->touchdowns == 0 || c->stateTime > 1.0f)) {
+                   (c->touchdowns == 0 || c->stateTime > 1.0f) && !fixGap && c->fixAbove >= GROUND_FIXES && !c->takeoffHold &&
+                   estValid(c, fixOk, EST_VALID_VZ) && within(e->x[0] - c->zFloorFix, EST_VALID_DZ)) {
             // after a touchdown the floor's height settles first (zGround lags 0.5 s): a touchdown called in the
             // air must not start a take-off from up there
+            hoverGuessAgain(c);
             c->thrOut = p->takeoffStart * c->hover.thr;
             setState(c, ALT_STATE_TAKEOFF);
         }
         break;
 
     case ALT_STATE_TAKEOFF: {
-        if (c->failsafe || c->cmdLand || !fixOk) {
+        // the camera calls the lift-off: without its fixes (none fused for takeoffFixTimeout) the ramp waits, and
+        // where it may be up unseen (the accelerometer is not asked any more) it comes down at once
+        const bool blindUp = fixGap && c->zFree < 0.0f;
+        if (c->failsafe || c->cmdLand || !fixOk || blindUp) {
             // past the thrust that can lift it, it may be in the air before the lift-off is seen (the fixes come
             // late, or not at all with the host gone): never stop the motors there. Come down as from FLY, blind
             // without the camera; the touchdown stops it (and disarms on a failsafe). A vision gap alone under
             // the slow ramp's thrust goes back to idle and may start again
-            const float liftFrac = (c->failsafe || c->cmdLand) ? p->liftoffThrFrac : p->takeoffSlowFrac;
+            const float liftFrac = (c->failsafe || c->cmdLand || blindUp) ? p->liftoffThrFrac : p->takeoffSlowFrac;
             if (c->thrOut * maxf(in->cosTilt, 0.7f) >= liftFrac * c->hover.thr) {
                 c->failsafe |= ALT_FS_FIX;     // the estimate was held on the floor through the take-off: blind
+                if (blindUp && fixOk) {
+                    c->takeoffAbort = true;     // down under the thrust the floor last carried it at, latched
+                }
                 bumpless(c, c->thrOut, in->cosTilt, -p->landVz);
                 setState(c, ALT_STATE_LAND);
                 break;
@@ -785,37 +845,59 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             setState(c, ALT_STATE_GROUND);      // a vision gap before lift-off: back to idle, it may start again
             break;
         }
-        // the accelerometer alone, once the thrust could lift it (liftoffThrFrac of the hover estimate: a fresh boot's
+        // the accelerometer, once the thrust could lift it (liftoffThrFrac of the hover estimate: a fresh boot's
         // guess may be a quarter too high, and then it leaves the floor well below the guess; further below, the
         // offset model's error would integrate into a fake climb): a lift-off shows here before the camera, 100-200 ms
-        // late
-        if (c->thrOut * maxf(in->cosTilt, 0.7f) >= p->liftoffThrFrac * c->hover.thr) {
+        // late. Its call is provisional (takeoffUnsure) until the camera confirms; zFree < 0: it cried wolf in this
+        // attempt and is not asked again
+        const float cosT = maxf(in->cosTilt, 0.7f);
+        const bool accAsked = c->zFree >= 0.0f;
+        if (accAsked && c->thrOut * cosT >= p->liftoffThrFrac * c->hover.thr) {
             c->vzFree = maxf(c->vzFree + c->accCorr * dt, 0.0f);     // the floor: it cannot sink
-            c->zFree += c->vzFree * dt;
-        } else {
+            c->zFree = c->vzFree > 0.0f ? c->zFree + c->vzFree * dt : 0.0f;      // (the height of the present climb)
+        } else if (accAsked) {
             c->vzFree = c->zFree = 0.0f;
         }
         if (c->vzFree <= 0.0f) {
-            c->thrLiftoff = c->thrLag * maxf(in->cosTilt, 0.7f);    // the floor still carried it at this thrust
+            c->thrLiftoff = c->thrLag * cosT;    // the floor still carried it at this thrust
         }
         const float cap = p->thrMax < 1.5f * c->hover.thr ? p->thrMax : 1.5f * c->hover.thr;
-        const float ramp = c->thrOut < p->takeoffSlowFrac * c->hover.thr ? p->takeoffRamp : p->takeoffRampSlow;
-        c->thrOut = clampf(c->thrOut + ramp * c->hover.thr * dt, 0.0f, cap);
+        if (!fixGap) {
+            const float ramp = c->thrOut < p->takeoffSlowFrac * c->hover.thr ? p->takeoffRamp : p->takeoffRampSlow;
+            c->thrOut = clampf(c->thrOut + ramp * c->hover.thr * dt, 0.0f, cap);
+        }
         const bool rpmOk = c->rpmHover <= 0.0f || p->rpmLiftFrac <= 0.0f || in->rpm <= 0.0f ||
                            in->rpm >= p->rpmLiftFrac * c->rpmHover;
         // no lift-off is possible far below hover thrust: that keeps a drifting estimate from faking one
         const bool thrustOk = c->thrOut >= p->liftoffThrFrac * c->hover.thr;
-        const bool accLift = c->zFree > p->liftoffDz && c->vzFree > p->liftoffVz;
-        if ((c->fixAbove >= 2 || accLift) && rpmOk && thrustOk) {
-            if (accLift && c->fixAbove < 2) {
+        // the ceiling held without a lift-off (a battery that cannot, or held down): stop the motors, latched
+        c->contactTime = c->thrOut >= cap ? c->contactTime + dt : 0.0f;
+        if (c->contactTime > TAKEOFF_NOLIFT_S && c->fixAbove == 0) {
+            c->failsafe |= ALT_FS_GUARD;
+            c->guard = ALT_GUARD_PUSH;
+            c->thrOut = 0.0f;
+            setState(c, ALT_STATE_GROUND);
+            break;
+        }
+        const bool accLift = accAsked && c->zFree > p->liftoffDz && c->vzFree > p->liftoffVz;
+        const bool seen = c->fixAbove >= LIFTOFF_FIXES;
+        if ((seen || accLift) && rpmOk && thrustOk) {
+            if (!seen) {
                 // the camera has not caught up: start from what the accelerometer says
                 const float dx[3] = { c->zFree, c->vzFree, 0.0f };
                 estCorrect(e, dx, e->head);
             }
             // it left the floor at about thrLiftoff: a hover guess above that (a fresh boot's) is too high, and the
             // position loop's thrust is scaled by it (HIL 20261210 tk3: +23 % at the hand-over, up to 0.46 m at
-            // 0.7 m/s, then down onto the floor)
-            c->hover.thr = clampf(c->thrLiftoff, p->hoverMin, c->hover.thr);
+            // 0.7 m/s, then down onto the floor). Never cut far under the configured guess; seen by the camera alone
+            // (the ramp went on until it flew) the guess is not left far under the thrust it flies at now either: a
+            // weak battery's hover is above the guess, and the position loop's thrust would let it down again
+            float lo = maxf(p->hoverMin, HOVER_CUT_FRAC * p->hoverInit), hi = c->hover.thr;
+            if (seen) {
+                lo = maxf(lo, c->thrLag * cosT - LIFTOFF_THR_BACK * p->hoverInit);
+                hi = maxf(hi, minf(lo, p->hoverMax));
+            }
+            c->hover.thr = clampf(c->thrLiftoff, minf(lo, hi), hi);
             const float vzSp = vzForZ(c, c->cmdZRef, c->cmdVzFf);
             bumpless(c, c->thrOut, in->cosTilt, vzSp);
             // the bias learnt on the floor was at idle and the accelerometer offset model is only so good at
@@ -826,7 +908,10 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             c->takeoffWindow = true;
             c->takeoffAbort = false;
             c->takeoffSettled = 0.0f;
+            const uint8_t above = c->fixAbove;
             setState(c, ALT_STATE_FLY);
+            c->fixAbove = above;
+            c->takeoffUnsure = !seen;      // the accelerometer's call: provisional until the camera confirms it
         } else {
             c->flags |= ALT_FLAG_LANDED;
         }
@@ -834,6 +919,24 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
     }
 
     case ALT_STATE_FLY: {
+        if (c->takeoffUnsure && !c->failsafe) {
+            // the accelerometer called the lift-off: the camera confirms it, or, with its fixes there and none of
+            // them above the floor for LIFTOFF_CONFIRM_S, it is still down (20261211_083544: 1.5 s and 3 s of "flight"
+            // on the floor, the hover thrust learnt there). Back onto the ramp, by the camera alone from here
+            if (c->fixAbove >= 2) {
+                c->takeoffUnsure = false;
+            } else if (c->stateTime > LIFTOFF_CONFIRM_S && !fixGap) {
+                c->liftoffs--;
+                c->takeoffWindow = false;
+                c->integ = 0.0f;
+                hoverGuessAgain(c);
+                setState(c, ALT_STATE_TAKEOFF);
+                c->zFree = -1.0f;
+                c->thrOut = maxf(c->thrLiftoff / maxf(in->cosTilt, 0.7f), p->takeoffStart * c->hover.thr);
+                c->flags |= ALT_FLAG_LANDED;
+                break;
+            }
+        }
         if (c->failsafe || c->cmdLand) {
             setState(c, ALT_STATE_LAND);
             c->thrOut = controlVz(c, -p->landVz, in->cosTilt, dt);
@@ -861,7 +964,7 @@ float altLoopCoreUpdate(altLoopCore_t *c, const altLoopInput_t *in)
             break;
         }
         // learn hover thrust and rpm in steady flight (not while something holds it up)
-        if (c->stateTime > 0.5f && c->supportTime <= 0.0f) {
+        if (c->stateTime > 0.5f && c->supportTime <= 0.0f && !c->takeoffUnsure) {
             c->hover.sumAcc += c->accCorr;
             c->hover.sumThr += c->thrLag * maxf(in->cosTilt, 0.7f);
             if (++c->hover.n >= HOVER_DECIMATION) {

@@ -942,6 +942,56 @@ static void testBadFixes(void)
     plant = PLANT_IDEAL;
 }
 
+// The take-off waits for an estimate the position loop would fly on: engaged on the floor with good fixes of x, y, z but
+// no heading (the loop would stay level, without a position hold), the vertical channel stays on the floor; with the
+// heading it spools up
+static void testTakeoffHold(void)
+{
+    altLoopParams_t ap;
+    altLoopParamsDefaults(&ap);
+    static altLoopCore_t alt;
+    altLoopCoreInit(&alt, &ap);
+    posLoopParams_t pp;
+    posLoopParamsDefaults(&pp);
+    static posLoopCore_t pc;
+    posLoopCoreInit(&pc, &pp);
+    posLoopSetpoint_t sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.p[2] = 0.3f;
+    posLoopInput_t pin;
+    memset(&pin, 0, sizeof(pin));
+    pin.dt = 0.002f;
+    pin.armed = pin.modeOk = true;
+    pin.R[0][0] = pin.R[1][1] = pin.R[2][2] = 1.0f;
+    uint32_t now = 1000000;
+    int stateNoYaw = -1;
+    bool holdNoYaw = false;
+    for (int k = 0; k < 3000; k++) {
+        now += 2000;
+        const bool yaw = k >= 1500;
+        if (k % 16 == 0) {
+            const float pos[3] = { 0.0f, 0.0f, 0.0f };
+            posLoopCoreFix(&pc, &alt, pos, yaw, 0.0f, now - 60000, 0.0f, now);
+        }
+        if (k % 10 == 0) {
+            altLoopCoreCommand(&alt, true, false, sp.p[2], 0.0f, now);
+            posLoopCoreCommand(&pc, true, false, &sp, now);
+        }
+        const altLoopInput_t ain = { .dt = 0.002f, .nowUs = now, .accUp = 0.0f, .cosTilt = 1.0f, .armed = true, .modeOk = true };
+        altLoopCoreUpdate(&alt, &ain);
+        pin.nowUs = now;
+        posLoopCoreUpdate(&pc, &alt, &pin);
+        if (k == 1499) {
+            stateNoYaw = alt.state;
+            holdNoYaw = alt.takeoffHold;
+        }
+    }
+    printf("take-off hold: without a heading alt state %d (hold %d), with it state %d (hold %d)\n", stateNoYaw, holdNoYaw,
+           alt.state, alt.takeoffHold);
+    CHECK(stateNoYaw == ALT_STATE_GROUND && holdNoYaw, "no take-off while the position loop has no heading (state %d)", stateNoYaw);
+    CHECK(alt.state == ALT_STATE_TAKEOFF && !alt.takeoffHold, "the take-off starts once it has (state %d)", alt.state);
+}
+
 #ifdef TEST_EKF
 // take-off from the floor to 0.5 m: lift-off, the climb, the settle (the real airframe)
 static void testTakeoff(void)
@@ -1487,6 +1537,7 @@ int main(int argc, char **argv)
     testClosedLoop();
     testRealAirframe();
     testBadFixes();
+    testTakeoffHold();
     testTakeoffHil();
 #ifdef TEST_EKF
     testTakeoff();

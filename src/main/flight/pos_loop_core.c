@@ -440,6 +440,15 @@ void posLoopCoreUpdate(posLoopCore_t *c, altLoopCore_t *alt, const posLoopInput_
                        c->est[0].rejectRun < POS_REJECT_LEVEL && c->est[1].rejectRun < POS_REJECT_LEVEL;
     // the fixes stopped or keep disagreeing in flight: the IMU's velocity is still good for a while, stop on it
     const bool brakeOk = settled;
+    // no take-off into a flight this loop would not fly (level, no position hold): the horizontal estimate settled on
+    // fresh fixes, finite, and the heading known
+    bool xyFinite = true;
+    for (int i = 0; i < 2; i++) {
+        uint32_t u[2];
+        memcpy(u, c->est[i].x, sizeof(u));      // (the bits: the compiler's fast-math knows no NaN)
+        xyFinite = xyFinite && (u[0] & 0x7f800000u) != 0x7f800000u && (u[1] & 0x7f800000u) != 0x7f800000u;
+    }
+    alt->takeoffHold = c->cmdEngage && !(fixOk && c->yawInit && xyFinite);
     bool engaged = c->cmdEngage && in->armed && in->modeOk && altLoopCoreActive(alt) && !c->released;
     if (engaged && in->stick > p->stickRelease) {
         c->released = true;         // the pilot's sticks: roll, pitch and yaw are theirs until the host re-engages
